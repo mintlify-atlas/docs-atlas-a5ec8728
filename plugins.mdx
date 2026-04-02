@@ -1,0 +1,322 @@
+---
+title: "Plugins"
+description: "Extend FusionCache with the IFusionCachePlugin interface — subscribe to events, add custom behavior, and distribute your plugin as a NuGet package."
+---
+
+Plugins are the primary extension point in FusionCache. They let you package custom behavior — subscribing to events, emitting metrics, sending notifications — in a self-contained, reusable unit that integrates cleanly with the FusionCache lifecycle.
+
+## The IFusionCachePlugin interface
+
+Every plugin implements `IFusionCachePlugin`, which requires exactly two methods:
+
+```csharp
+public interface IFusionCachePlugin
+{
+    /// <summary>
+    /// Called right after adding the plugin to a FusionCache instance.
+    /// If it throws, the plugin is automatically removed.
+    /// </summary>
+    void Start(IFusionCache cache);
+
+    /// <summary>
+    /// Called right before removing the plugin from a FusionCache instance.
+    /// </summary>
+    void Stop(IFusionCache cache);
+}
+```
+
+`Start` is where you subscribe to events and initialize your plugin. `Stop` is where you unsubscribe and clean up. This contract keeps the plugin lifecycle explicit and predictable.
+
+## Creating a plugin
+
+Here is a minimal plugin that listens for fail-safe activation events and sends an email notification:
+
+```csharp
+using System;
+using ZiggyCreatures.Caching.Fusion.Events;
+
+namespace ZiggyCreatures.Caching.Fusion.Plugins.MyAwesomePlugins
+{
+  public class FailSafeEMailPlugin
+    : IFusionCachePlugin
+  {
+
+    public void Start(IFusionCache cache)
+    {
+      // ADD THE HANDLER
+      cache.Events.FailSafeActivate += OnFailSafeActivate;
+    }
+
+    public void Stop(IFusionCache cache)
+    {
+      // REMOVE THE HANDLER
+      cache.Events.FailSafeActivate -= OnFailSafeActivate;
+    }
+
+    private void OnFailSafeActivate(object sender, FusionCacheEntryEventArgs e)
+    {
+      // DO SOMETHING HERE...
+    }
+  }
+}
+```
+
+Event handlers are subscribed in `Start` and unsubscribed in `Stop`. Any unhandled exceptions in event handlers are automatically caught and logged by FusionCache, so you do not need to add extra error handling around the handler itself.
+
+### Adding behavior to the handler
+
+The handler can contain any logic. The example below sends an email using [MailKit](https://github.com/jstedfast/MailKit):
+
+```csharp
+private void OnFailSafeActivate(object sender, FusionCacheEntryEventArgs e)
+{
+  // PREPARE THE MAIL MESSAGE
+  var email = new MimeMessage();
+  email.From.Add(MailboxAddress.Parse("[FROM_ADDRESS]"));
+  email.To.Add(MailboxAddress.Parse("[TO_ADDRESS]"));
+  email.Subject = "Fail-safe has been activated";
+  email.Body = new TextPart(TextFormat.Plain)
+  {
+    Text = $"A fail-safe activation has occurred at {DateTimeOffset.UtcNow:O} UTC for the cache key {e.Key}"
+  };
+
+  // SEND IT
+  using (var smtp = new SmtpClient())
+  {
+    smtp.Connect("smtp.ethereal.email", 587, SecureSocketOptions.StartTls);
+    smtp.Authenticate("[USERNAME]", "[PASSWORD]");
+    smtp.Send(email);
+    smtp.Disconnect(true);
+  }
+}
+```
+
+<Note>
+  This is an illustrative example. Synchronously sending emails inside an event handler is not a pattern to use in production — use a queue or background service instead.
+</Note>
+
+## Adding plugin configuration
+
+Hard-coding addresses and credentials is not practical. Follow the standard [Options pattern](https://docs.microsoft.com/en-us/aspnet/core/fundamentals/configuration/options) to make your plugin configurable.
+
+**Define an options class:**
+
+```csharp
+public class FailSafeEMailPluginOptions
+  : IOptions<FailSafeEMailPluginOptions>
+{
+  public string? FromAddress { get; set; }
+  public string? ToAddress { get; set; }
+  public string? SmtpHost { get; set; }
+  public int SmtpPort { get; set; } = 25;
+  public string? SmtpUsername { get; set; }
+  public string? SmtpPassword { get; set; }
+
+  FailSafeEMailPluginOptions IOptions<FailSafeEMailPluginOptions>.Value
+  {
+    get { return this; }
+  }
+}
+```
+
+**Inject it into the plugin:**
+
+```csharp
+public class FailSafeEMailPlugin
+  : IFusionCachePlugin
+{
+
+  private FailSafeEMailPluginOptions _options;
+
+  public FailSafeEMailPlugin(IOptions<FailSafeEMailPluginOptions> optionsAccessor)
+  {
+    // GET THE OPTIONS
+    _options = optionsAccessor.Value;
+  }
+
+  public void Start(IFusionCache cache)
+  {
+    // ADD THE HANDLER
+    cache.Events.FailSafeActivate += OnFailSafeActivate;
+  }
+
+  public void Stop(IFusionCache cache)
+  {
+    // REMOVE THE HANDLER
+    cache.Events.FailSafeActivate -= OnFailSafeActivate;
+  }
+
+  private void OnFailSafeActivate(object sender, FusionCacheEntryEventArgs e)
+  {
+    // PREPARE THE MAIL MESSAGE
+    var email = new MimeMessage();
+    email.From.Add(MailboxAddress.Parse(_options.FromAddress));
+    email.To.Add(MailboxAddress.Parse(_options.ToAddress));
+    email.Subject = "Fail-safe has been activated";
+    email.Body = new TextPart(TextFormat.Plain)
+    {
+      Text = $"A fail-safe activation has occurred at {DateTimeOffset.UtcNow:O} UTC for the cache key {e.Key}"
+    };
+
+    // SEND IT
+    using (var smtp = new SmtpClient())
+    {
+      smtp.Connect(_options.SmtpHost, _options.SmtpPort, SecureSocketOptions.StartTls);
+      smtp.Authenticate(_options.SmtpUsername, _options.SmtpPassword);
+      smtp.Send(email);
+      smtp.Disconnect(true);
+    }
+  }
+}
+```
+
+## Registering plugins
+
+<Tabs>
+  <Tab title="With DI (all registered)">
+    Register your plugin against the `IFusionCachePlugin` service, then tell FusionCache to pick up all registered plugins:
+
+    ```csharp
+    services.AddTransient<IFusionCachePlugin, MyPlugin>();
+
+    services.AddFusionCache()
+      .WithAllRegisteredPlugins()
+    ;
+    ```
+
+    You can register multiple plugins — FusionCache will pick them all up:
+
+    ```csharp
+    services.AddTransient<IFusionCachePlugin, MyFirstPlugin>();
+    services.AddTransient<IFusionCachePlugin, MySecondPlugin>();
+
+    services.AddFusionCache()
+      .WithAllRegisteredPlugins()
+    ;
+    ```
+  </Tab>
+  <Tab title="With DI (instance)">
+    Pass a plugin instance or factory directly to `WithPlugin`:
+
+    ```csharp
+    services.AddFusionCache()
+      .WithPlugin(new MyPlugin(...))
+    ;
+    ```
+  </Tab>
+  <Tab title="Without DI">
+    Create instances and add them with `cache.AddPlugin`:
+
+    ```csharp
+    var firstPlugin = new MyFirstPlugin();
+    var secondPlugin = new MySecondPlugin();
+
+    var cache = new FusionCache(new FusionCacheOptions());
+
+    cache.AddPlugin(firstPlugin);
+    cache.AddPlugin(secondPlugin);
+    ```
+
+    If `Start` throws, `AddPlugin` wraps the original exception in an `InvalidOperationException`. In the DI path, exceptions are caught and logged automatically without propagating.
+  </Tab>
+</Tabs>
+
+## Adding a custom registration extension
+
+For a polished experience, expose a dedicated `AddMyFusionCachePlugin` extension method that wires up both the options and the plugin registration:
+
+```csharp
+using System;
+using ZiggyCreatures.Caching.Fusion;
+using ZiggyCreatures.Caching.Fusion.Plugins;
+using ZiggyCreatures.Caching.Fusion.Plugins.MyAwesomePlugins;
+
+namespace Microsoft.Extensions.DependencyInjection
+{
+  public static class FailSafeEMailPluginServiceCollectionExtensions
+  {
+    public static IServiceCollection AddFusionCacheFailSafeEMailPlugin(this IServiceCollection services, Action<FusionCacheOptions>? setupOptionsAction = null)
+    {
+      if (services is null)
+        throw new ArgumentNullException(nameof(services));
+
+      // ENSURE THE OPTIONS SYSTEM IS AVAILABLE
+      services.AddOptions();
+
+      // OPTIONAL CUSTOM CONFIGURATION OF OPTIONS
+      if (setupOptionsAction is object)
+        services.Configure(setupOptionsAction);
+
+      //REGISTER THE SERVICE
+      services.AddSingleton<IFusionCachePlugin, FailSafeEMailPlugin>();
+
+      return services;
+    }
+  }
+}
+```
+
+Users can then configure your plugin with a strongly-typed lambda:
+
+```csharp
+services.AddFusionCacheFailSafeEMailPlugin(options =>
+{
+  options.FromAddress = "sender@example.org";
+  options.ToAddress = "target@example.org";
+  options.SmtpHost = "smtp.ethereal.email";
+  options.SmtpPort = 587;
+  options.SmtpUsername = "[USERNAME]";
+  options.SmtpPassword = "[PASSWORD]";
+});
+```
+
+Or without DI:
+
+```csharp
+var myPlugin = new FailSafeEMailPlugin(new FailSafeEMailPluginOptions()
+{
+  FromAddress = "sender@example.org",
+  ToAddress = "target@example.org",
+  SmtpHost = "smtp.ethereal.email",
+  SmtpPort = 587,
+  SmtpUsername = "[USERNAME]",
+  SmtpPassword = "[PASSWORD]"
+});
+
+var cache = new FusionCache(new FusionCacheOptions());
+
+cache.AddPlugin(myPlugin);
+```
+
+## Removing plugins
+
+When a `FusionCache` instance is disposed, all plugins are automatically stopped and removed — you do not need to do anything.
+
+If you need to remove a specific plugin while keeping the cache instance alive, call `cache.RemovePlugin`. This calls `Stop` on the plugin and then removes it.
+
+## Third-party plugins
+
+[JoeShook](https://github.com/JoeShook) maintains a set of metrics plugins for FusionCache:
+
+<CardGroup cols={3}>
+  <Card title="FusionCache.Metrics.Core" icon="box" href="https://www.nuget.org/packages/JoeShook.ZiggyCreatures.FusionCache.Metrics.Core">
+    Core metrics abstractions for FusionCache plugins.
+  </Card>
+  <Card title="EventCounters plugin" icon="box" href="https://www.nuget.org/packages/JoeShook.ZiggyCreatures.FusionCache.Metrics.EventCounters">
+    Emit metrics via .NET EventCounters.
+  </Card>
+  <Card title="AppMetrics plugin" icon="box" href="https://www.nuget.org/packages/JoeShook.ZiggyCreatures.FusionCache.Metrics.AppMetrics">
+    Emit metrics via the App.Metrics library.
+  </Card>
+</CardGroup>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Events" icon="bell" href="/events">
+    Full reference for the events available to subscribe to inside a plugin.
+  </Card>
+  <Card title="Dependency injection" icon="syringe" href="/dependency-injection">
+    How FusionCache integrates with the .NET DI container.
+  </Card>
+</CardGroup>

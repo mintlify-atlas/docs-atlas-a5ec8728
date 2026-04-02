@@ -1,0 +1,125 @@
+---
+title: "Introduction"
+description: "FusionCache is a fast, robust hybrid cache for .NET with advanced resiliency features — combining in-memory (L1) and distributed (L2) caching behind a single, simple API."
+---
+
+## What is FusionCache?
+
+FusionCache is an easy to use, fast and robust hybrid cache with advanced resiliency features.
+
+Being a **hybrid cache** means it can work both as a normal memory cache (L1) or, optionally, as a multi-level cache (L1+L2) where the second level can be any implementation of the standard `IDistributedCache` interface. This gives you better scalability, better performance, and more resiliency in a multi-node scenario — or just to ease cold starts after a restart.
+
+Optionally, it can also use a **backplane**: in a multi-node scenario this sends notifications to the other nodes to keep each node's memory cache perfectly synchronized, without any extra work on your part.
+
+## How it compares to IMemoryCache and IDistributedCache
+
+FusionCache is designed to feel like a native part of .NET. It follows the same naming conventions as the standard memory and distributed cache components:
+
+|                   | MemoryCache               | DistributedCache               | FusionCache               |
+| :---------------- | :------------------------ | :----------------------------- | :------------------------ |
+| **Interface**     | `IMemoryCache`            | `IDistributedCache`            | `IFusionCache`            |
+| **Implementation**| `MemoryCache`             | `[Various]Cache`               | `FusionCache`             |
+| **Options**       | `MemoryCacheOptions`      | `[Various]CacheOptions`        | `FusionCacheOptions`      |
+| **Entry Options** | `MemoryCacheEntryOptions` | `DistributedCacheEntryOptions` | `FusionCacheEntryOptions` |
+
+If you have used either `IMemoryCache` or `IDistributedCache`, you will feel at home with FusionCache.
+
+## The factory pattern
+
+The core method in FusionCache is `GetOrSet`. You pass it a cache key, a **factory** function that fetches the value when it's not cached, and per-call options:
+
+```csharp
+var id = 42;
+
+var product = cache.GetOrSet<Product>(
+    $"product:{id}",
+    _ => GetProductFromDb(id), // factory: called only when cache misses
+    options => options.SetDuration(TimeSpan.FromMinutes(1))
+);
+```
+
+FusionCache searches for the value across all configured cache levels. If nothing is found, it calls the factory to get the value, saves it according to the options provided, and returns it — all transparently.
+
+Special care is taken to ensure that **only one factory per key** runs concurrently, preventing the [cache stampede](https://en.wikipedia.org/wiki/Cache_stampede) problem automatically.
+
+## Cache levels
+
+FusionCache transparently manages two caching levels:
+
+- **L1 (memory cache)**: Always present. Provides fast in-process access to hot data with high data locality. You can supply any `IMemoryCache` implementation or let FusionCache create one automatically.
+- **L2 (distributed cache)**: Optional. Any `IDistributedCache` implementation works — Redis, Memcached, SQL Server, and more. Useful for sharing data across nodes and easing cold starts. Errors at this level can be automatically handled without impacting the application.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Fail-safe" icon="shield" href="/fail-safe">
+    Reuse an expired cache entry as a temporary fallback when the data source is unavailable, keeping your service online during outages.
+  </Card>
+  <Card title="Cache stampede prevention" icon="bolt" href="/cache-stampede">
+    Automatic coordination ensures only one factory runs per key at a time, even under high concurrency.
+  </Card>
+  <Card title="Soft/hard timeouts" icon="clock" href="/timeouts">
+    Set time limits on factory execution. A slow database won't slow down your application when a stale value is available as a fallback.
+  </Card>
+  <Card title="Eager refresh" icon="rotate" href="/eager-refresh">
+    Start a non-blocking background refresh before a cache entry expires, reducing latency spikes proactively.
+  </Card>
+  <Card title="Backplane" icon="tower-broadcast" href="/backplane">
+    In multi-node deployments, FusionCache sends eviction notifications to keep all nodes in sync automatically.
+  </Card>
+  <Card title="Auto-recovery" icon="arrows-rotate" href="/auto-recovery">
+    Self-healing for transient failures in the distributed cache or backplane, preventing out-of-sync issues without manual intervention.
+  </Card>
+  <Card title="Tagging" icon="tag" href="/tagging">
+    Tag cache entries and expire them all at once with a single call to `RemoveByTag`, with no upfront cost even on large caches.
+  </Card>
+  <Card title="OpenTelemetry" icon="chart-line" href="/opentelemetry">
+    Native observability support with traces and metrics, compatible with Jaeger, Prometheus, Honeycomb, and any other OpenTelemetry-compatible tool.
+  </Card>
+  <Card title="Named caches" icon="layer-group" href="/named-caches">
+    Work with multiple independently configured caches in the same application, just like named HTTP clients.
+  </Card>
+  <Card title="Microsoft HybridCache" icon="microsoft" href="/microsoft-hybrid-cache">
+    FusionCache is the first third-party implementation of Microsoft's HybridCache abstraction, introduced in .NET 9.
+  </Card>
+  <Card title="Dependency injection" icon="plug" href="/dependency-injection">
+    First-class DI support with a fluent builder API for clean, testable configuration.
+  </Card>
+  <Card title="Logging" icon="file-lines" href="/logging">
+    Comprehensive structured logging via the standard `ILogger<T>` interface, with fine-grained control over log levels per event type.
+  </Card>
+</CardGroup>
+
+## Core methods
+
+At a high level, `IFusionCache` exposes six core methods — each available in both sync and async variants:
+
+| Method | Description |
+| :--- | :--- |
+| `GetOrSet[Async]` | Get a cached value, or call the factory and cache the result. |
+| `GetOrDefault[Async]` | Get a cached value, or return a default without calling a factory. |
+| `TryGet[Async]` | Try to get a cached value, returning a `MaybeValue<T>`. |
+| `Set[Async]` | Put a value in the cache, overwriting any existing entry. |
+| `Expire[Async]` | Logically expire an entry, keeping it available as a fail-safe fallback in L1. |
+| `Remove[Async]` | Remove an entry from the cache. |
+
+There are also `RemoveByTag[Async]` and `Clear[Async]` for bulk operations across all cache levels.
+
+## Supported platforms
+
+FusionCache targets `.NET Standard 2.0`, which means it runs on .NET Framework (4.6.1+), .NET Core 2+, .NET 5/6/7/8/9+, and Mono 5.4+.
+
+<Note>
+  If you are running on .NET Framework 4.6.1, Microsoft recommends upgrading to 4.7.2 or higher to avoid known dependency issues with .NET Standard packages.
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quick start" icon="rocket" href="/quickstart">
+    Install FusionCache and write your first cached call in minutes.
+  </Card>
+  <Card title="Step-by-step guide" icon="graduation-cap" href="/step-by-step">
+    Follow a complete narrative walkthrough from a bare DB call to a fully resilient multi-node cache setup.
+  </Card>
+</CardGroup>

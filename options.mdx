@@ -1,0 +1,400 @@
+---
+title: "Options"
+description: "Every configuration option in FusionCache: cache-wide FusionCacheOptions and per-entry FusionCacheEntryOptions, with defaults and descriptions."
+---
+
+FusionCache has two kinds of options, mirroring the pattern already used by `IMemoryCache` and `IDistributedCache`:
+
+| | Cache-wide | Per-entry |
+|---|---|---|
+| `IMemoryCache` | `MemoryCacheOptions` | `MemoryCacheEntryOptions` |
+| `IDistributedCache` | `[Various]CacheOptions` | `DistributedCacheEntryOptions` |
+| `FusionCache` | `FusionCacheOptions` | `FusionCacheEntryOptions` |
+
+<Tip>
+  All options are fully documented via IntelliSense — hover over any property in your editor for details.
+</Tip>
+
+---
+
+## FusionCacheOptions
+
+`FusionCacheOptions` applies to an entire cache instance. You set it once at startup.
+
+### DefaultEntryOptions
+
+The most important property in `FusionCacheOptions` is `DefaultEntryOptions`. It is a `FusionCacheEntryOptions` object that acts as the **baseline** for every method call.
+
+```csharp
+var options = new FusionCacheOptions()
+{
+    DefaultEntryOptions = new FusionCacheEntryOptions
+    {
+        Duration = TimeSpan.FromMinutes(1),
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30)
+    }
+};
+```
+
+When you call a method without passing any options, `DefaultEntryOptions` is used as-is:
+
+```csharp
+// Uses DefaultEntryOptions exactly
+cache.Set<int>("foo", 42);
+```
+
+When you pass a lambda, FusionCache duplicates `DefaultEntryOptions` and applies your changes to the copy:
+
+```csharp
+cache.Set<int>(
+    "foo",
+    42,
+    // Duplicate DefaultEntryOptions, then change Duration and enable fail-safe
+    options => options.SetDuration(TimeSpan.FromMinutes(2)).SetFailSafe(true)
+);
+```
+
+When you pass a `FusionCacheEntryOptions` instance directly, it is used **as-is** — `DefaultEntryOptions` is not consulted.
+
+### All FusionCacheOptions properties
+
+<AccordionGroup>
+  <Accordion title="Identity & naming">
+    <ParamField path="CacheName" type="string" default="FusionCache">
+      The name of the cache. Used for identification and, in multi-node scenarios, shared between nodes to create a logical association.
+    </ParamField>
+    <ParamField path="CacheKeyPrefix" type="string?">
+      A prefix prepended to every cache key. Useful when multiple named caches share a storage backend. For example, if set to `"MyCache:"`, a call with key `"Product/123"` operates on `"MyCache:Product/123"`.
+    </ParamField>
+    <ParamField path="DistributedCacheKeyModifierMode" type="CacheKeyModifierMode" default="Prefix">
+      Controls how the cache key is modified for the distributed cache — for example, to include the wire format version prefix (`v2:`).
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Auto-recovery">
+    <ParamField path="EnableAutoRecovery" type="bool" default="true">
+      Enables auto-recovery for transient errors. Failed backplane notifications are queued and retried when connectivity is restored.
+    </ParamField>
+    <ParamField path="AutoRecoveryDelay" type="TimeSpan" default="2s">
+      How long to wait before processing the auto-recovery queue. Set this higher than your distributed cache's reconnection delay to ensure all nodes are ready.
+    </ParamField>
+    <ParamField path="AutoRecoveryMaxItems" type="int?">
+      Maximum number of items in the auto-recovery queue. `null` means no limit. Set this to cap memory use in extreme scenarios.
+    </ParamField>
+    <ParamField path="AutoRecoveryMaxRetryCount" type="int?">
+      Maximum retry attempts per auto-recovery item before it is discarded. `null` means no limit. Automatic cleanup handles most cases without setting this.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Distributed cache">
+    <ParamField path="DistributedCacheCircuitBreakerDuration" type="TimeSpan" default="none">
+      Duration of the circuit-breaker for distributed cache operations. When `TimeSpan.Zero`, the circuit-breaker is disabled.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Backplane">
+    <ParamField path="BackplaneCircuitBreakerDuration" type="TimeSpan" default="none">
+      Duration of the circuit-breaker for backplane operations. When `TimeSpan.Zero`, the circuit-breaker is disabled.
+    </ParamField>
+    <ParamField path="BackplaneChannelPrefix" type="string?">
+      Prefix for the backplane channel name. If not set, `CacheName` is used.
+    </ParamField>
+    <ParamField path="IgnoreIncomingBackplaneNotifications" type="bool" default="false">
+      Ignores incoming backplane notifications. This is **dangerous** and should not be set in any normal scenario.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Diagnostics & logging">
+    <ParamField path="IgnoreTimeoutsWhenDebugging" type="bool" default="false">
+      Ignores all configured timeouts when a debugger is attached (`Debugger.IsAttached`). Useful during development.
+    </ParamField>
+    <ParamField path="EnableBestPracticesAdvisor" type="bool" default="true">
+      Checks for common best-practice violations at runtime and logs warnings when they are detected.
+    </ParamField>
+    <ParamField path="ReThrowOriginalExceptions" type="bool" default="false">
+      When re-throwing is enabled, rethrows the original exception as-is rather than wrapping it in a FusionCache-specific exception type.
+    </ParamField>
+    <ParamField path="IncoherentOptionsNormalizationLogLevel" type="LogLevel" default="Warning">
+      Log level used when options have incoherent values that were automatically normalized (for example, when `FailSafeMaxDuration` is shorter than `Duration`).
+    </ParamField>
+    <ParamField path="SerializationErrorsLogLevel" type="LogLevel" default="Error">
+      Log level for serialization and deserialization errors during distributed cache operations.
+    </ParamField>
+    <ParamField path="DistributedCacheSyntheticTimeoutsLogLevel" type="LogLevel" default="Warning">
+      Log level for soft/hard synthetic timeouts on distributed cache operations.
+    </ParamField>
+    <ParamField path="DistributedCacheErrorsLogLevel" type="LogLevel" default="Warning">
+      Log level for all other distributed cache errors.
+    </ParamField>
+    <ParamField path="FactorySyntheticTimeoutsLogLevel" type="LogLevel" default="Warning">
+      Log level for synthetic timeouts during factory execution.
+    </ParamField>
+    <ParamField path="FactoryErrorsLogLevel" type="LogLevel" default="Warning">
+      Log level for all other factory errors.
+    </ParamField>
+    <ParamField path="FailSafeActivationLogLevel" type="LogLevel" default="Warning">
+      Log level when a fail-safe fallback is activated.
+    </ParamField>
+    <ParamField path="EventHandlingErrorsLogLevel" type="LogLevel" default="Warning">
+      Log level for errors in event handlers.
+    </ParamField>
+    <ParamField path="BackplaneSyntheticTimeoutsLogLevel" type="LogLevel" default="Warning">
+      Log level for synthetic timeouts during backplane operations.
+    </ParamField>
+    <ParamField path="BackplaneErrorsLogLevel" type="LogLevel" default="Warning">
+      Log level for all other backplane errors.
+    </ParamField>
+    <ParamField path="PluginsInfoLogLevel" type="LogLevel" default="Information">
+      Log level for informational plugin messages.
+    </ParamField>
+    <ParamField path="PluginsErrorsLogLevel" type="LogLevel" default="Error">
+      Log level for plugin errors.
+    </ParamField>
+    <ParamField path="EnableSyncEventHandlersExecution" type="bool" default="false">
+      Runs all event handlers synchronously. This is **strongly discouraged** as it slows FusionCache and all other handlers.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## FusionCacheEntryOptions
+
+`FusionCacheEntryOptions` controls the behavior of an individual cache entry. Pass it (or a setup lambda) to any core method to override the defaults for that specific call.
+
+Options marked with **adaptive** can be modified from within a factory when using [adaptive caching](/adaptive-caching).
+
+### How options apply per call
+
+Each method call resolves options in one of three ways:
+
+1. **No options passed** → `DefaultEntryOptions` is used as-is (no allocation)
+2. **Lambda passed** → `DefaultEntryOptions` is duplicated, then the lambda is applied
+3. **Instance passed** → that instance is used as-is, no defaults inherited
+
+When using adaptive caching, FusionCache protects you from accidentally mutating a shared options object: it duplicates options behind the scenes only when an actual mutation is attempted.
+
+### Core timing
+
+<ParamField path="Duration" type="TimeSpan" default="30 seconds">
+  The logical lifetime of a cache entry. When fail-safe is **disabled**, this is the actual TTL in the cache. When fail-safe is **enabled**, the entry remains physically stored for `FailSafeMaxDuration` but is considered logically expired after `Duration`.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="JitterMaxDuration" type="TimeSpan" default="none">
+  Maximum additional random duration added on top of `Duration`. Helps prevent coordinated expiry across nodes (a variant of the cache stampede problem).
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="MemoryCacheDuration" type="TimeSpan?" default="null">
+  Custom TTL for the memory cache (L1) only. When `null`, `Duration` is used. Setting this to a shorter value causes L1 to refresh from L2 more frequently.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="DistributedCacheDuration" type="TimeSpan?" default="null">
+  Custom TTL for the distributed cache (L2) only. When `null`, `Duration` is used.
+
+  **Adaptive.**
+</ParamField>
+
+### Fail-safe
+
+<ParamField path="IsFailSafeEnabled" type="bool" default="false">
+  Enables fail-safe: if a factory fails or times out, FusionCache returns the stale cached value instead of throwing.
+</ParamField>
+
+<ParamField path="FailSafeMaxDuration" type="TimeSpan" default="1 day">
+  How long a fail-safe entry can be retained for use as a fallback after it has logically expired. Only relevant when `IsFailSafeEnabled` is `true`.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="FailSafeThrottleDuration" type="TimeSpan" default="30 seconds">
+  When fail-safe activates, the stale value is temporarily treated as fresh for this duration, preventing continuous retries to the factory.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="DistributedCacheFailSafeMaxDuration" type="TimeSpan?" default="null">
+  Override for `FailSafeMaxDuration` specifically for L2. When `null`, `FailSafeMaxDuration` applies.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="AllowStaleOnReadOnly" type="bool" default="false">
+  Allows `TryGet` and `GetOrDefault` to return stale data. Useful after calling `Expire` when you want "better than nothing" reads.
+</ParamField>
+
+### Factory timeouts
+
+<ParamField path="FactorySoftTimeout" type="TimeSpan" default="none">
+  Maximum time the factory may run before FusionCache returns the stale value (fail-safe must be enabled and a stale value must exist). The factory continues in the background.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="FactoryHardTimeout" type="TimeSpan" default="none">
+  Maximum time the factory may run in any case, even when no stale fallback exists. After this timeout an exception is thrown or fail-safe is attempted.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="AllowTimedOutFactoryBackgroundCompletion" type="bool" default="true">
+  When a factory hits a soft or hard timeout, allows it to complete in the background and update the cache with the new value when it finishes.
+</ParamField>
+
+### Distributed cache
+
+<ParamField path="DistributedCacheSoftTimeout" type="TimeSpan" default="none">
+  Maximum time allowed for a distributed cache operation when a fallback is available. After this timeout, the cached L1 value (possibly stale) is used.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="DistributedCacheHardTimeout" type="TimeSpan" default="none">
+  Maximum time allowed for a distributed cache operation in any case.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="AllowBackgroundDistributedCacheOperations" type="bool" default="false">
+  Runs distributed cache operations (set, remove, etc.) in the background rather than blocking the calling thread. This improves throughput but can cause rare consistency edge cases.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="SkipDistributedCacheRead" type="bool" default="false">
+  Skips reading from L2 for this call.
+</ParamField>
+
+<ParamField path="SkipDistributedCacheWrite" type="bool" default="false">
+  Skips writing to L2 for this call.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="SkipDistributedCacheReadWhenStale" type="bool" default="false">
+  When an L1 entry is found but stale, FusionCache normally checks L2 in case another node has a fresher value. Set this to `true` to skip that L2 check — useful when L2 is local (such as SQLite) rather than truly distributed.
+</ParamField>
+
+<ParamField path="ReThrowDistributedCacheExceptions" type="bool" default="false">
+  Bubbles up distributed cache exceptions to the caller. Requires `AllowBackgroundDistributedCacheOperations` to be `false` and no timeouts set.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="ReThrowSerializationExceptions" type="bool" default="true">
+  Bubbles up serialization exceptions. Disable this to silently swallow serialization errors.
+
+  **Adaptive.**
+</ParamField>
+
+### Memory cache
+
+<ParamField path="Size" type="long?" default="null">
+  Sets `MemoryCacheEntryOptions.Size` on the underlying `IMemoryCache`. Use when the memory cache is configured with a size limit.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="Priority" type="CacheItemPriority" default="Normal">
+  Sets `MemoryCacheEntryOptions.Priority`, which controls eviction order when the memory cache is under pressure.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="SkipMemoryCacheRead" type="bool" default="false">
+  Skips reading from L1. Use with caution — this removes cache stampede protection and increases L2 load.
+</ParamField>
+
+<ParamField path="SkipMemoryCacheWrite" type="bool" default="false">
+  Skips writing to L1. Use with caution.
+
+  **Adaptive.**
+</ParamField>
+
+### Locking
+
+<ParamField path="LockTimeout" type="TimeSpan" default="Timeout.InfiniteTimeSpan">
+  Timeout when acquiring the per-key lock used for cache stampede protection. Rarely needed; set this only to avoid a theoretical deadlock.
+</ParamField>
+
+<ParamField path="MemoryLockTimeout" type="TimeSpan?" default="null">
+  Override for `LockTimeout` for the memory locker specifically. When `null`, `LockTimeout` is used.
+</ParamField>
+
+<ParamField path="DistributedLockTimeout" type="TimeSpan?" default="null">
+  Override for `LockTimeout` for the distributed locker specifically. When `null`, `LockTimeout` is used.
+</ParamField>
+
+<ParamField path="SkipDistributedLocker" type="bool" default="false">
+  Bypasses the distributed lock. Cache stampede protection will not extend across nodes.
+</ParamField>
+
+### Backplane
+
+<ParamField path="SkipBackplaneNotifications" type="bool" default="false">
+  Suppresses backplane notifications for this call. Other nodes will not be notified of changes.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="AllowBackgroundBackplaneOperations" type="bool" default="true">
+  By default, backplane operations are non-blocking. Set to `false` to block until the backplane operation completes.
+
+  **Adaptive.**
+</ParamField>
+
+<ParamField path="ReThrowBackplaneExceptions" type="bool" default="false">
+  Bubbles up backplane exceptions to the caller. Requires `AllowBackgroundBackplaneOperations` to be `false`.
+
+  **Adaptive.**
+</ParamField>
+
+### Eager refresh
+
+<ParamField path="EagerRefreshThreshold" type="float?" default="null">
+  A threshold (0.0–1.0) expressed as a fraction of `Duration`. When a cache access occurs after this fraction of the entry's lifetime has elapsed, a background refresh starts immediately — while the still-valid cached value is returned to the caller. For example, `0.8` with a 10-minute `Duration` triggers a background refresh after 8 minutes.
+
+  **Adaptive.**
+</ParamField>
+
+---
+
+## Adaptive caching
+
+Options marked **adaptive** can be changed from within a `GetOrSet` factory using the `FusionCacheFactoryExecutionContext<T>` object:
+
+```csharp
+var result = await cache.GetOrSetAsync<MyData>(
+    "my-key",
+    async (ctx, ct) =>
+    {
+        var data = await FetchFromDbAsync(ct);
+
+        // Change duration based on data freshness
+        ctx.Options.Duration = data.IsStale
+            ? TimeSpan.FromSeconds(10)
+            : TimeSpan.FromMinutes(5);
+
+        return data;
+    }
+);
+```
+
+You can also replace the options object entirely:
+
+```csharp
+ctx.Options = new FusionCacheEntryOptions
+{
+    Duration = TimeSpan.FromMinutes(1),
+    IsFailSafeEnabled = true
+};
+```
+
+FusionCache automatically protects against accidentally mutating a shared options object: it duplicates options behind the scenes only when a mutation is actually attempted, and only when the object was not already marked safe for adaptive use.

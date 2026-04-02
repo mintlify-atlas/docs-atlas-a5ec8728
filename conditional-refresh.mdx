@@ -1,0 +1,96 @@
+---
+title: "Conditional Refresh"
+description: "Avoid re-fetching and re-processing large payloads when the underlying data hasn't changed, using ETags or LastModified timestamps inside your factory."
+---
+
+When a cache entry expires, FusionCache calls your factory to get fresh data. If the factory fetches from a remote service or database, it typically retrieves the full payload — even if that payload hasn't changed since the last call. For large objects this is wasteful: unnecessary bandwidth, deserialization, and processing.
+
+Conditional Refresh solves this by letting your factory check whether the data has actually changed before returning a new value. If it hasn't changed, the factory tells FusionCache to reuse the stale value as-is — no write, no deserialization, no wasted work.
+
+## The HTTP analogy
+
+This pattern mirrors [HTTP Conditional Requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Conditional_requests). An HTTP client sends an `If-None-Match` header with the cached ETag. If the server responds with `304 Not Modified`, the client reuses its cached copy. Conditional Refresh brings the same mechanism to FusionCache factory calls.
+
+## The factory execution context
+
+Every factory receives a `FusionCacheFactoryExecutionContext<TValue>` parameter. This context exposes everything you need for conditional refresh:
+
+| Member | Type | Description |
+|---|---|---|
+| `StaleValue` | `MaybeValue<TValue>` | The previously cached value, if available. |
+| `ETag` | `string?` | The ETag stored with the previous value, if any. |
+| `LastModified` | `DateTimeOffset?` | The last-modified timestamp stored with the previous value, if any. |
+| `HasStaleValue` | `bool` | `true` if a stale value exists. |
+| `HasETag` | `bool` | `true` if an ETag was previously stored. |
+| `HasLastModified` | `bool` | `true` if a last-modified timestamp was previously stored. |
+| `NotModified()` | method | Signals that the data is unchanged; FusionCache reuses the stale value. |
+| `Modified(value, etag, lastModified)` | method | Returns a new value, optionally with updated ETag/LastModified metadata. |
+
+The context also exposes `Options` for [Adaptive Caching](/adaptive-caching), so all FusionCache features can be composed freely.
+
+## Practical example
+
+The following factory makes a conditional HTTP GET. If the server returns `304 Not Modified`, it calls `ctx.NotModified()` and FusionCache keeps the existing cached value without any write. If the server returns a full response, the factory returns the new value via `ctx.Modified()` and stores the updated ETag for the next refresh cycle.
+
+```csharp
+var product = await cache.GetOrSetAsync<Product>(
+    $"product:{id}",
+    async (ctx, ct) =>
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"/api/product/{id}");
+
+        if (ctx.HasETag && ctx.HasStaleValue)
+        {
+            // ETAG + STALE VALUE -> TRY WITH A CONDITIONAL GET
+            req.Headers.Add("If-None-Match", ctx.ETag);
+        }
+
+        using var resp = await client.SendAsync(req, ct);
+
+        if (resp.StatusCode == HttpStatusCode.NotModified)
+        {
+            // NOT MODIFIED -> RETURN STALE VALUE
+            return ctx.NotModified();
+        }
+
+        resp.EnsureSuccessStatusCode();
+
+        // NORMAL RESPONSE: SAVE ETAG + RETURN VALUE
+        return ctx.Modified(
+            await resp.Content.ReadFromJsonAsync<Product>(),
+            resp.Headers.ETag?.ToString()
+        );
+    },
+    opt => opt.SetDuration(duration).SetFailSafe(true)
+);
+```
+
+## What happens on NotModified
+
+When the factory returns `ctx.NotModified()`:
+
+- FusionCache does **not** write a new value to L1 or L2.
+- The existing entry's expiration is **reset** as if it had just been cached — the entry gets a full new `Duration`.
+- The ETag and LastModified metadata are preserved unchanged.
+- No backplane notification is sent, because nothing actually changed.
+
+This means the cache stays warm and coherent with minimal overhead on the data source.
+
+## Combining with other features
+
+Conditional Refresh composes cleanly with the rest of FusionCache:
+
+<CardGroup cols={2}>
+  <Card title="Fail-Safe" icon="life-ring" href="/fail-safe">
+    Set `SetFailSafe(true)` so the stale value is returned if the data source is temporarily unavailable, even before the factory can check the ETag.
+  </Card>
+  <Card title="Timeouts" icon="clock" href="/timeouts">
+    Add `SetFactoryTimeouts()` to cap how long the conditional HTTP call is allowed to take before falling back to the stale value.
+  </Card>
+  <Card title="Eager Refresh" icon="bolt" href="/eager-refresh">
+    Combine with `SetEagerRefresh()` to perform the conditional check in the background before the entry expires, keeping the cache warm with zero blocking.
+  </Card>
+  <Card title="Adaptive Caching" icon="sliders" href="/adaptive-caching">
+    Use `ctx.Options` to adjust the `Duration` dynamically — for example, caching longer when the data source says the resource is stable.
+  </Card>
+</CardGroup>

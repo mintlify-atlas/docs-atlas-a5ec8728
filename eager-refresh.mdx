@@ -1,0 +1,113 @@
+---
+title: "Eager Refresh"
+description: "Trigger a background cache refresh before expiration so users always receive fresh data without waiting for a factory call."
+---
+
+When a cached entry expires, the next request must wait for the factory to complete before it gets a result. Even with [soft timeouts](/timeouts), the first request after expiration may be briefly delayed or receive stale data.
+
+Eager Refresh solves this by starting a background factory call **before** the entry expires — as long as requests are still coming in for it — so the cache is always warm when it matters.
+
+## How it works
+
+You set an `EagerRefreshThreshold`: a float between `0.0` and `1.0` representing the percentage of the entry's `Duration` after which a background refresh should be triggered if a request arrives.
+
+For example, with a `Duration` of 10 minutes and a threshold of `0.9`:
+
+- Requests during the first **9 minutes** (0–90%) are served the cached value with no side effects.
+- The **first request** that arrives between **9 and 10 minutes** (90–100%) is still served the cached value immediately — but it also kicks off a background factory call.
+- By the time 10 minutes elapse, the cache is already populated with fresh data.
+
+<Note>
+Eager Refresh is request-driven, not timer-driven. A background refresh only starts if a request arrives during the threshold window. If no request comes in, the entry expires normally and the next request triggers a standard refresh. This prevents stale entries from accumulating in the cache indefinitely.
+</Note>
+
+FusionCache also applies [Cache Stampede](/cache-stampede) protection to eager refresh: even if many requests arrive during the threshold window, only one background factory call is started.
+
+## Valid threshold range
+
+The threshold must be `> 0.0` and `< 1.0`. Values outside this range (`<= 0.0` or `>= 1.0`) are treated as `null`, meaning eager refresh is disabled.
+
+<Tip>
+A threshold of `0.8` or higher works well in most cases. Very low values like `0.1` cause near-constant background refreshes and can overload your data source.
+</Tip>
+
+## Why a percentage, not a TimeSpan?
+
+The threshold is relative to each entry's `Duration` by design. FusionCache's `DefaultEntryOptions` lets you set a single threshold that works correctly regardless of the duration used in any particular call.
+
+If the threshold were a fixed `TimeSpan` (e.g., 9 minutes), a cache entry with a 1-hour duration would start refreshing after just 15% of its lifetime — almost certainly not what you want. By using a percentage, a threshold of `0.9` always means "start refreshing after 90% of this entry's lifetime, whatever that is."
+
+This is the same design Akamai uses for their [Cache Prefresh](https://techdocs.akamai.com/property-mgr/docs/cache-prefresh-refresh) feature.
+
+## Example
+
+The following examples build up from basic caching to the full combination of eager refresh and timeouts.
+
+### Basic caching — no protection from slow refreshes
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(10))
+        .SetFailSafe(true)
+);
+```
+
+Any request arriving after 10 minutes blocks until the factory completes.
+
+### With a soft timeout — bounded blocking
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(10))
+        .SetFailSafe(true)
+        .SetFactoryTimeouts(TimeSpan.FromMilliseconds(100))
+);
+```
+
+The first post-expiry request waits at most 100 ms. If the factory hasn't finished, stale data is returned and the factory completes in the background.
+
+### With eager refresh — zero blocking for active entries
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(10))
+        .SetFailSafe(true)
+        .SetEagerRefresh(0.9f)
+);
+```
+
+The first request after 9 minutes triggers a non-blocking background refresh. By 10 minutes, the cache is already up to date.
+
+### Combined — eager refresh + soft timeout
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(10))
+        .SetFailSafe(true)
+        .SetFactoryTimeouts(TimeSpan.FromMilliseconds(100))
+        .SetEagerRefresh(0.9f)
+);
+```
+
+This combination covers all scenarios:
+
+| Scenario | Behavior |
+|---|---|
+| Request in the first 9 min | Served instantly from cache |
+| First request between 9–10 min | Served instantly from cache; background refresh starts |
+| Request after 10 min, factory fast (&lt;100 ms) | Fresh data returned immediately |
+| Request after 10 min, factory slow (&gt;100 ms) | Stale data returned; factory completes in background |
+
+The result is fresh data as soon as possible, no blocking, and full Cache Stampede protection throughout.

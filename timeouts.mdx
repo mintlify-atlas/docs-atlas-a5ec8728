@@ -1,0 +1,120 @@
+---
+title: "Soft & Hard Timeouts"
+description: "Prevent slow factories and distributed cache operations from slowing down your application, with automatic background completion."
+---
+
+When a factory is slow — due to a slow database, network congestion, or overload — every caller waits for the full duration. This compounds under load and can make your application feel unresponsive.
+
+FusionCache provides two types of factory timeouts that let you return a response quickly while the factory continues running in the background.
+
+## Factory timeouts
+
+### Soft timeout (`FactorySoftTimeout`)
+
+A soft timeout applies **only when there is a stale (expired) entry available** as a fallback. If the factory exceeds the timeout:
+
+1. The expired entry is returned immediately to the caller
+2. The factory keeps running in the background
+3. When the factory completes, the cache is updated with the fresh value
+
+This requires [fail-safe](/fail-safe) to be enabled (since stale entries need to be retained).
+
+### Hard timeout (`FactoryHardTimeout`)
+
+A hard timeout applies **regardless of whether a stale entry exists**. If the factory exceeds the timeout:
+
+- If a stale entry exists → it is returned (same as soft timeout)
+- If no stale entry exists → a `SyntheticTimeoutException` is thrown
+
+Hard timeout is your last line of defense against unbounded factory execution.
+
+<Note>
+Both timeout types respect `AllowTimedOutFactoryBackgroundCompletion` (enabled by default). When a timeout fires, the factory keeps running in the background and updates the cache when it finishes — giving you a fast response now and fresh data as soon as it's available.
+</Note>
+
+## Example
+
+Without timeouts, a slow factory blocks for its full duration:
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options.SetDuration(TimeSpan.FromMinutes(2))
+);
+```
+
+With fail-safe and a soft timeout of 100 ms:
+
+```csharp
+product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(2))
+        .SetFailSafe(true)
+        .SetFactoryTimeouts(TimeSpan.FromMilliseconds(100))
+);
+```
+
+Now if the factory takes longer than 100 ms:
+- The expired entry is returned in ~100 ms total
+- The factory completes in the background and updates the cache
+- The next caller gets the fresh value with no wait
+
+With both soft and hard timeouts:
+
+```csharp
+options => options
+    .SetDuration(TimeSpan.FromMinutes(2))
+    .SetFailSafe(true, TimeSpan.FromHours(2))
+    .SetFactoryTimeouts(
+        softTimeout: TimeSpan.FromMilliseconds(100),
+        hardTimeout: TimeSpan.FromSeconds(2)
+    )
+```
+
+- Soft timeout (100 ms): returns stale if available, factory continues in background
+- Hard timeout (2 s): if there's no stale entry after 2 s, throws `SyntheticTimeoutException`
+
+## Distributed cache timeouts
+
+Slow distributed cache operations can also affect performance. Use these options on `FusionCacheEntryOptions`:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `DistributedCacheSoftTimeout` | `TimeSpan` | none | Max time for a distributed cache read before falling back to L1. |
+| `DistributedCacheHardTimeout` | `TimeSpan` | none | Max time for any distributed cache operation, regardless. |
+| `AllowBackgroundDistributedCacheOperations` | `bool` | `false` | Run non-critical distributed cache writes in the background (fire-and-forget). |
+
+<Warning>
+If you enable `AllowBackgroundDistributedCacheOperations` and then directly read from the distributed cache (bypassing FusionCache), the value may not have been written yet. This is only a concern if you mix direct distributed cache access with FusionCache.
+</Warning>
+
+## Suppressing timeout log warnings
+
+Timeout events are logged at `Warning` level by default. You can reduce the noise in `FusionCacheOptions`:
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(opt =>
+    {
+        opt.FactorySyntheticTimeoutsLogLevel = LogLevel.Debug;
+        opt.DistributedCacheSyntheticTimeoutsLogLevel = LogLevel.Debug;
+    });
+```
+
+<CardGroup cols={2}>
+  <Card title="Fail-Safe" icon="life-ring" href="/fail-safe">
+    Required for soft timeouts — retains expired entries as fallbacks.
+  </Card>
+  <Card title="Eager Refresh" icon="bolt" href="/eager-refresh">
+    Refresh before expiry to avoid timeouts altogether.
+  </Card>
+  <Card title="Background Distributed Operations" icon="arrows-spin" href="/background-distributed-operations">
+    Run L2 writes in the background for better throughput.
+  </Card>
+  <Card title="Options Reference" icon="sliders" href="/options">
+    Full reference for all timeout-related options.
+  </Card>
+</CardGroup>

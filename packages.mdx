@@ -1,0 +1,184 @@
+---
+title: "Packages"
+description: "All official NuGet packages for FusionCache, plus community-maintained third-party packages."
+---
+
+FusionCache is distributed across several focused NuGet packages. The core package is all you need to get started; everything else is optional and additive.
+
+## Core
+
+<CardGroup cols={1}>
+  <Card title="ZiggyCreatures.FusionCache" icon="box">
+    The core package. Includes the `IFusionCache` interface, `FusionCache` implementation, all resiliency features (fail-safe, cache stampede protection, timeouts, eager refresh, auto-recovery), and the full fluent builder API. This is the only package required for a fully functional cache.
+  </Card>
+</CardGroup>
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache
+```
+</CodeGroup>
+
+---
+
+## Observability & testing
+
+<CardGroup cols={2}>
+  <Card title="ZiggyCreatures.FusionCache.OpenTelemetry" icon="chart-line">
+    Adds native OpenTelemetry support. Plug this in during startup to get traces, metrics, and structured telemetry out of FusionCache with no extra configuration.
+  </Card>
+  <Card title="ZiggyCreatures.FusionCache.Chaos" icon="flask">
+    Adds controlled chaos to your cache for testing. Simulate random failures, delays, and errors so you can verify your application handles cache outages gracefully.
+  </Card>
+</CardGroup>
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.OpenTelemetry
+dotnet add package ZiggyCreatures.FusionCache.Chaos
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache.OpenTelemetry
+Install-Package ZiggyCreatures.FusionCache.Chaos
+```
+</CodeGroup>
+
+---
+
+## Serializers
+
+A serializer is required when you use a distributed cache (L2). FusionCache needs to serialize values to store them remotely and deserialize them when reading back. Pick the one that matches your existing serialization stack.
+
+| Package | Based on | Notes |
+|---|---|---|
+| `ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson` | [Newtonsoft Json.NET](https://www.newtonsoft.com/json) | Most compatible, widest ecosystem support |
+| `ZiggyCreatures.FusionCache.Serialization.SystemTextJson` | [System.Text.Json](https://learn.microsoft.com/en-us/dotnet/api/system.text.json) | Built into .NET, no extra dependencies |
+| `ZiggyCreatures.FusionCache.Serialization.NeueccMessagePack` | [MessagePack-CSharp](https://github.com/neuecc/MessagePack-CSharp) | Binary format, compact and fast |
+| `ZiggyCreatures.FusionCache.Serialization.ProtoBufNet` | [protobuf-net](https://github.com/protobuf-net/protobuf-net) | Protobuf binary format |
+| `ZiggyCreatures.FusionCache.Serialization.CysharpMemoryPack` | [MemoryPack](https://github.com/Cysharp/MemoryPack) | Extremely fast binary serializer |
+| `ZiggyCreatures.FusionCache.Serialization.ServiceStackJson` | [ServiceStack](https://servicestack.net/) | ServiceStack JSON serializer |
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson
+dotnet add package ZiggyCreatures.FusionCache.Serialization.SystemTextJson
+dotnet add package ZiggyCreatures.FusionCache.Serialization.NeueccMessagePack
+dotnet add package ZiggyCreatures.FusionCache.Serialization.ProtoBufNet
+dotnet add package ZiggyCreatures.FusionCache.Serialization.CysharpMemoryPack
+dotnet add package ZiggyCreatures.FusionCache.Serialization.ServiceStackJson
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson
+Install-Package ZiggyCreatures.FusionCache.Serialization.SystemTextJson
+Install-Package ZiggyCreatures.FusionCache.Serialization.NeueccMessagePack
+Install-Package ZiggyCreatures.FusionCache.Serialization.ProtoBufNet
+Install-Package ZiggyCreatures.FusionCache.Serialization.CysharpMemoryPack
+Install-Package ZiggyCreatures.FusionCache.Serialization.ServiceStackJson
+```
+</CodeGroup>
+
+<Note>
+  If you are already using one of these serializers elsewhere in your project, use the matching FusionCache serializer package to share the same dependency and avoid version conflicts.
+</Note>
+
+---
+
+## Backplanes
+
+A backplane lets multiple nodes running FusionCache stay in sync. When one node updates or removes an entry, the backplane broadcasts that change so other nodes can invalidate their local (L1) copy immediately.
+
+<CardGroup cols={2}>
+  <Card title="ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis" icon="server">
+    Production backplane backed by Redis via StackExchange.Redis. Use this in any multi-node deployment where you already have Redis available.
+  </Card>
+  <Card title="ZiggyCreatures.FusionCache.Backplane.Memory" icon="memory">
+    In-process memory backplane. Not useful in production (all nodes share the same process), but handy for integration testing where you want to simulate a multi-node setup locally.
+  </Card>
+</CardGroup>
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis
+dotnet add package ZiggyCreatures.FusionCache.Backplane.Memory
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis
+Install-Package ZiggyCreatures.FusionCache.Backplane.Memory
+```
+</CodeGroup>
+
+---
+
+## Microsoft HybridCache adapter
+
+<CardGroup cols={1}>
+  <Card title="ZiggyCreatures.FusionCache.MicrosoftHybridCache" icon="microsoft">
+    Lets FusionCache serve as the implementation behind Microsoft's `HybridCache` abstraction introduced in .NET 9. You get the standard `HybridCache` API while FusionCache handles all the underlying work — L1+L2 caching, stampede protection, fail-safe, and the rest.
+  </Card>
+</CardGroup>
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.MicrosoftHybridCache
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache.MicrosoftHybridCache
+```
+</CodeGroup>
+
+---
+
+## Locking
+
+These packages provide alternative locking implementations for specific scenarios.
+
+| Package | Purpose |
+|---|---|
+| `ZiggyCreatures.FusionCache.Locking.AsyncKeyed` | Async keyed locking for per-key concurrency control |
+| `ZiggyCreatures.FusionCache.Locking.Distributed.Memory` | In-memory distributed locking (for testing) |
+| `ZiggyCreatures.FusionCache.Locking.Distributed.Redis` | Redis-backed distributed locking |
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.Locking.AsyncKeyed
+dotnet add package ZiggyCreatures.FusionCache.Locking.Distributed.Memory
+dotnet add package ZiggyCreatures.FusionCache.Locking.Distributed.Redis
+```
+```powershell Package Manager Console
+Install-Package ZiggyCreatures.FusionCache.Locking.AsyncKeyed
+Install-Package ZiggyCreatures.FusionCache.Locking.Distributed.Memory
+Install-Package ZiggyCreatures.FusionCache.Locking.Distributed.Redis
+```
+</CodeGroup>
+
+---
+
+## Third-party packages
+
+The community has published additional packages that extend FusionCache with metrics integrations.
+
+<Info>
+  These packages are maintained by the community, not by the FusionCache authors. Refer to each package's repository for documentation and support.
+</Info>
+
+| Package | Purpose |
+|---|---|
+| `JoeShook.ZiggyCreatures.FusionCache.Metrics.Core` | Core metrics abstractions for FusionCache, by [JoeShook](https://github.com/JoeShook) |
+| `JoeShook.ZiggyCreatures.FusionCache.Metrics.EventCounters` | Metrics via .NET EventCounters |
+| `JoeShook.ZiggyCreatures.FusionCache.Metrics.AppMetrics` | Metrics via [App.Metrics](https://www.app-metrics.io/) |
+
+<CodeGroup>
+```bash dotnet CLI
+dotnet add package JoeShook.ZiggyCreatures.FusionCache.Metrics.Core
+dotnet add package JoeShook.ZiggyCreatures.FusionCache.Metrics.EventCounters
+dotnet add package JoeShook.ZiggyCreatures.FusionCache.Metrics.AppMetrics
+```
+```powershell Package Manager Console
+Install-Package JoeShook.ZiggyCreatures.FusionCache.Metrics.Core
+Install-Package JoeShook.ZiggyCreatures.FusionCache.Metrics.EventCounters
+Install-Package JoeShook.ZiggyCreatures.FusionCache.Metrics.AppMetrics
+```
+</CodeGroup>

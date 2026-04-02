@@ -1,0 +1,264 @@
+---
+title: "Cache levels (L1 + L2)"
+description: "How FusionCache coordinates an in-memory L1 cache with an optional distributed L2 cache — setup, wire format versioning, level-specific options, and disk cache."
+---
+
+FusionCache supports two caching levels that it coordinates transparently:
+
+- **L1 (memory)** — an in-process `IMemoryCache`, fast and local
+- **L2 (distributed)** — any `IDistributedCache` implementation (Redis, SQL Server, Memcached, SQLite, and more)
+
+Your application code does not change when you add L2. FusionCache handles synchronization, serialization, error handling, and fallback logic automatically.
+
+---
+
+## Why two levels?
+
+### Cold start
+
+When an app restarts with only L1, the memory cache is empty. Every request misses the cache and hits the database until the cache warms up. This burst of database traffic is a **cold start**.
+
+With L2, restarted nodes can read from the shared distributed cache immediately, drastically reducing cold-start pressure.
+
+### Horizontal scalability
+
+When running multiple nodes, each node has its own L1 cache. A write on one node does not update the others. Over time, L1 caches on different nodes diverge.
+
+With L2, all nodes share a common distributed cache. Combined with a [backplane](/backplane), you can keep L1 caches on all nodes in sync in real time.
+
+---
+
+## Setting up L2
+
+### Install packages
+
+You need three things: FusionCache itself, an `IDistributedCache` implementation, and a serializer.
+
+<Tabs>
+  <Tab title="dotnet CLI">
+    ```bash
+    dotnet add package ZiggyCreatures.FusionCache
+    dotnet add package ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson
+    dotnet add package Microsoft.Extensions.Caching.StackExchangeRedis
+    ```
+  </Tab>
+  <Tab title="Package Manager">
+    ```powershell
+    Install-Package ZiggyCreatures.FusionCache
+    Install-Package ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson
+    Install-Package Microsoft.Extensions.Caching.StackExchangeRedis
+    ```
+  </Tab>
+</Tabs>
+
+### With dependency injection (recommended)
+
+```csharp
+services.AddFusionCache()
+    .WithSerializer(
+        new FusionCacheNewtonsoftJsonSerializer()
+    )
+    .WithDistributedCache(
+        new RedisCache(new RedisCacheOptions { Configuration = "CONNECTION STRING" })
+    );
+```
+
+### Without dependency injection
+
+```csharp
+// Create the distributed cache
+var redis = new RedisCache(new RedisCacheOptions() { Configuration = "CONNECTION STRING" });
+
+// Create the serializer
+var serializer = new FusionCacheNewtonsoftJsonSerializer();
+
+// Create FusionCache and attach L2
+var cache = new FusionCache(new FusionCacheOptions());
+cache.SetupDistributedCache(redis, serializer);
+```
+
+---
+
+## Available packages
+
+### IDistributedCache implementations
+
+| Package | Backend |
+|---------|---------|
+| `Microsoft.Extensions.Caching.StackExchangeRedis` | Redis (official Microsoft) |
+| `Microsoft.Extensions.Caching.SqlServer` | SQL Server (official Microsoft) |
+| `Microsoft.Extensions.Caching.Cosmos` | Azure Cosmos DB (official Microsoft) |
+| `MongoDbCache` | MongoDB |
+| `Community.Microsoft.Extensions.Caching.PostgreSql` | PostgreSQL |
+| `EnyimMemcachedCore` | Memcached |
+| `NeoSmart.Caching.Sqlite` | SQLite |
+| `AWS.AspNetCore.DistributedCacheProvider` | AWS DynamoDB |
+| `Aerospike.Extensions.Caching` | Aerospike |
+| `Apache.Extensions.Caching.Ignite` | Apache Ignite |
+| `Hazelcast.Net.Caching` | Hazelcast |
+
+### IFusionCacheSerializer implementations
+
+| Package | Format |
+|---------|--------|
+| `ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson` | JSON (Newtonsoft Json.NET) |
+| `ZiggyCreatures.FusionCache.Serialization.SystemTextJson` | JSON (System.Text.Json) |
+| `ZiggyCreatures.FusionCache.Serialization.NeueccMessagePack` | MessagePack |
+| `ZiggyCreatures.FusionCache.Serialization.ProtoBufNet` | Protobuf |
+| `ZiggyCreatures.FusionCache.Serialization.CysharpMemoryPack` | MemoryPack |
+| `ZiggyCreatures.FusionCache.Serialization.ServiceStackJson` | ServiceStack JSON |
+
+---
+
+## Wire format envelope
+
+L2 does not store only your cached value. FusionCache wraps it in an **envelope** containing metadata:
+
+```json
+{
+  "value": 123,
+  "timestamp": 123456789,
+  "tags": ["tag-1", "tag-2"]
+}
+```
+
+This metadata is what enables features like fail-safe, tagging, and accurate expiry tracking.
+
+If you inspect your Redis instance directly, you will see this envelope rather than the raw value. That is expected behavior.
+
+---
+
+## Wire format versioning
+
+The distributed cache is persistent: data written by one version of your app can be read by another. If FusionCache's internal envelope structure changes between releases, old and new instances reading the same keys could cause deserialization failures.
+
+FusionCache solves this by prefixing the distributed cache key with a wire format version identifier. The current version is `v2`, so:
+
+```csharp
+cache.Set("foo", 123, tags: ["tag-1", "tag-2"]);
+```
+
+…stores data under the key `v2:foo` in Redis, not `foo`.
+
+This means:
+- Old and new versions of FusionCache write to different keys and never conflict
+- You can upgrade incrementally without downtime or cache-wiping
+- If you use a `CacheKeyPrefix` (for example `"MyPrefix:"`), the full L2 key becomes `v2:MyPrefix:foo`; the L1 key remains `MyPrefix:foo` (no version prefix needed in memory, since memory is always fresh after a restart)
+
+<Note>
+  When multiple app instances share the same distributed cache and you upgrade only some of them, the updated instances read/write with the new key prefix while the others use the old prefix. There is no conflict, but the two groups do not share the same cache entries until all instances are updated.
+</Note>
+
+---
+
+## Level-specific options
+
+You can configure different behaviors for each level using per-entry options.
+
+### Per-level durations
+
+```csharp
+// Shorter L1 duration causes L1 to refresh from L2 more frequently
+cache.Set(
+    "product:42",
+    product,
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(5))              // logical TTL
+        .SetMemoryCacheDuration(TimeSpan.FromMinutes(1))   // L1 TTL
+        .SetDistributedCacheDuration(TimeSpan.FromMinutes(10)) // L2 TTL
+);
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `MemoryCacheDuration` | `TimeSpan?` | `null` | TTL for L1. When `null`, `Duration` is used. |
+| `DistributedCacheDuration` | `TimeSpan?` | `null` | TTL for L2. When `null`, `Duration` is used. |
+| `DistributedCacheFailSafeMaxDuration` | `TimeSpan?` | `null` | L2 override for `FailSafeMaxDuration`. When `null`, the shared value is used. |
+
+### Skip options
+
+Use these to bypass a specific level or operation for a single call:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `SkipMemoryCacheRead` | `false` | Skip reading from L1 |
+| `SkipMemoryCacheWrite` | `false` | Skip writing to L1 |
+| `SkipDistributedCacheRead` | `false` | Skip reading from L2 |
+| `SkipDistributedCacheWrite` | `false` | Skip writing to L2 |
+| `SkipDistributedCacheReadWhenStale` | `false` | Skip L2 read when L1 entry is stale |
+
+<Warning>
+  `SkipMemoryCacheRead` and `SkipMemoryCacheWrite` should be used with extreme caution. Bypassing L1 removes cache stampede protection and significantly increases load on L2.
+</Warning>
+
+### Distributed cache timeouts
+
+If L2 is slow, you can set timeouts so that FusionCache falls back to L1 rather than blocking:
+
+```csharp
+cache.GetOrSet(
+    "product:42",
+    _ => GetProductFromDb(),
+    options => options
+        .SetDistributedCacheTimeouts(
+            softTimeout: TimeSpan.FromMilliseconds(100),
+            hardTimeout: TimeSpan.FromMilliseconds(500)
+        )
+);
+```
+
+---
+
+## Background distributed operations
+
+By default, distributed cache writes block the calling thread. Enable background operations for a performance boost:
+
+```csharp
+options => options.SetDistributedCacheTimeouts(
+    allowBackgroundDistributedCacheOperations: true
+)
+```
+
+This is a fire-and-forget approach. The write happens asynchronously; the caller does not wait for it. Read the [background distributed operations](/background-distributed-operations) docs for the trade-offs.
+
+---
+
+## Catching serialization issues early
+
+Because L2 serializes your objects, serialization problems may be invisible until production. To catch them during development, configure a local in-memory distributed cache:
+
+```csharp
+builder.Services.AddFusionCache()
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions
+    {
+        SkipMemoryCacheRead = true,
+    })
+    .WithDistributedCache(
+        new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()))
+    )
+    .WithSerializer(
+        new FusionCacheNewtonsoftJsonSerializer()
+    );
+```
+
+This forces every read/write to go through serialization even though the backing store is local, surfacing type mismatch and configuration issues in development.
+
+<Tip>
+  Abstract types and interfaces cannot be deserialized (they cannot be instantiated). Make sure your serializer is configured to handle all concrete types you cache in L2.
+</Tip>
+
+---
+
+## Disk cache
+
+If you want L2 benefits (cold-start relief) without running a separate distributed cache server — for example, in a mobile or desktop app — you can use a local disk-based `IDistributedCache` implementation like SQLite.
+
+See the [disk cache](/disk-cache) page for details.
+
+---
+
+## Auto-recovery
+
+Distributed components are subject to transient failures. When L2 or the backplane becomes temporarily unavailable, FusionCache's auto-recovery feature queues failed operations and retries them when connectivity is restored.
+
+See the [auto-recovery](/auto-recovery) page for configuration details.

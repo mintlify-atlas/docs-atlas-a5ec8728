@@ -1,0 +1,136 @@
+---
+title: "Fail-Safe"
+description: "Reuse expired cache entries as a fallback when the data source is temporarily unavailable."
+---
+
+When a cache entry expires, FusionCache calls your factory to get a fresh value. If the factory fails — because the database is down, the network is slow, or anything else goes wrong — the exception normally bubbles up to your users.
+
+**Fail-safe** changes this: FusionCache keeps expired entries around as a safety net and reuses them transparently when the factory fails, letting your application stay online while automatically retrying in the background.
+
+<Note>
+Fail-safe must be enabled **when writing** an entry to the cache, not only when reading. It only applies to `GetOrSet` (where a factory is involved). For read-only methods like `TryGet` and `GetOrDefault`, use `AllowStaleOnReadOnly` instead.
+</Note>
+
+## How it works
+
+Enable fail-safe with three related options on `FusionCacheEntryOptions`:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `IsFailSafeEnabled` | `bool` | `false` | Enables the fail-safe mechanism for this entry. |
+| `FailSafeMaxDuration` | `TimeSpan` | `1 day` | How long to keep the entry as a potential fallback after its logical expiration. |
+| `FailSafeThrottleDuration` | `TimeSpan` | `30 sec` | When fail-safe activates, how long to reuse the stale value before trying the factory again. |
+
+The lifecycle works like this:
+
+1. Entry is cached with `Duration = 5 min` and `FailSafeMaxDuration = 2 hours`
+2. After 5 minutes the entry expires logically — FusionCache calls the factory
+3. Factory throws an exception (database down)
+4. Fail-safe activates: the expired value is put back in the cache for `FailSafeThrottleDuration` (e.g. 1 min) and returned to callers
+5. After 1 minute, FusionCache tries the factory again
+6. If the factory succeeds → fresh value cached for 5 min. If it fails again → stale value reused for another 1 min
+7. After a total of 2 hours (`FailSafeMaxDuration`) the entry is permanently removed
+
+## Basic example
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(5))
+        .SetFailSafe(true, TimeSpan.FromHours(2), TimeSpan.FromMinutes(1))
+);
+```
+
+<Tip>
+`SetFailSafe(enabled, maxDuration, throttleDuration)` is a fluent shorthand that sets all three options at once.
+</Tip>
+
+## Setting cache-wide defaults
+
+If you want fail-safe enabled for most entries, set it in `DefaultEntryOptions`:
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromMinutes(2);
+        opt.IsFailSafeEnabled = true;
+        opt.FailSafeMaxDuration = TimeSpan.FromHours(2);
+        opt.FailSafeThrottleDuration = TimeSpan.FromSeconds(30);
+    });
+```
+
+Then per-call you only override what differs:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    options => options.SetDuration(TimeSpan.FromMinutes(5))
+);
+```
+
+## Triggering fail-safe without throwing exceptions
+
+If you use the Result Pattern instead of exceptions, call `ctx.Fail()` on the factory context to activate fail-safe without throwing:
+
+```csharp
+var productResult = await cache.GetOrSetAsync<Result<Product>>(
+    $"product:{id}",
+    async (ctx, ct) =>
+    {
+        var result = await GetProductFromDbAsync(id);
+
+        if (!result.IsSuccess)
+        {
+            return ctx.Fail(result.Error);
+        }
+
+        return result;
+    },
+    opt => opt.SetDuration(TimeSpan.FromMinutes(5)).SetFailSafe(true)
+);
+```
+
+## Fallback value for first-time failures
+
+If fail-safe activates but nothing has ever been cached (cold start), there is no stale entry to reuse. You can provide a `failSafeDefaultValue` to avoid an exception in this case:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    "product:123",
+    _ => GetProductFromDb(123),
+    Product.Empty, // failSafeDefaultValue
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(5))
+        .SetFailSafe(true, TimeSpan.FromHours(2))
+);
+```
+
+## Stale reads without a factory
+
+For read-only methods (`TryGet`, `GetOrDefault`), use `AllowStaleOnReadOnly` to allow returning an expired entry:
+
+```csharp
+var product = cache.GetOrDefault<Product>(
+    "product:123",
+    options => options.SetAllowStaleOnReadOnly(true)
+);
+```
+
+<CardGroup cols={2}>
+  <Card title="Timeouts" icon="clock" href="/timeouts">
+    Combine fail-safe with soft/hard timeouts for slow factories.
+  </Card>
+  <Card title="Auto-Recovery" icon="arrows-rotate" href="/auto-recovery">
+    Self-healing for transient distributed cache and backplane failures.
+  </Card>
+  <Card title="Cache Stampede" icon="shield-halved" href="/cache-stampede">
+    Prevent multiple concurrent factory calls for the same key.
+  </Card>
+  <Card title="Eager Refresh" icon="bolt" href="/eager-refresh">
+    Refresh entries proactively before they expire.
+  </Card>
+</CardGroup>

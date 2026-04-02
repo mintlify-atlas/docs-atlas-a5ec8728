@@ -1,0 +1,155 @@
+---
+title: "Microsoft HybridCache support"
+description: "Use FusionCache as a drop-in implementation of the HybridCache abstraction introduced in .NET 9, with full access to FusionCache's additional features."
+---
+
+.NET 9 introduced `HybridCache` — an abstract class from Microsoft that acts as a common interface for hybrid caching in .NET. FusionCache can expose itself through this abstraction, making it usable by any code that depends on `HybridCache` while still delivering all the extra capabilities that FusionCache provides.
+
+<Note>
+FusionCache is the first third-party implementation of Microsoft HybridCache. Because Microsoft released their own default implementation later, FusionCache was also the world's first production-ready HybridCache implementation overall — including Microsoft's own.
+</Note>
+
+## Enabling the adapter
+
+Add `.AsHybridCache()` to your FusionCache registration:
+
+```csharp
+services.AddFusionCache()
+    .AsHybridCache();
+```
+
+Any component that requests `HybridCache` from the DI container will receive the FusionCache adapter transparently:
+
+```csharp
+public class SomeService(HybridCache cache)
+{
+    private HybridCache _cache = cache;
+
+    public async Task<string> GetSomeInfoAsync(string name, int id, CancellationToken token = default)
+    {
+        return await _cache.GetOrCreateAsync(
+            $"{name}-{id}", // Unique key to the cache entry
+            async cancel => await GetDataFromTheSourceAsync(name, id, cancel),
+            cancellationToken: token
+        );
+    }
+
+    public async Task<string> GetDataFromTheSourceAsync(string name, int id, CancellationToken token)
+    {
+        string someInfo = $"someinfo-{name}-{id}";
+        return someInfo;
+    }
+}
+```
+
+You can still inject `IFusionCache` in other services simultaneously. Both will resolve to the same underlying FusionCache instance:
+
+```csharp
+public class SomeService2(IFusionCache cache)
+{
+    private IFusionCache _cache = cache;
+
+    // Full FusionCache API available here
+}
+```
+
+## Feature comparison
+
+<AccordionGroup>
+  <Accordion title="Features shared with the Microsoft implementation">
+    - Cache stampede protection
+    - L1-only (memory) or L1+L2 (memory + distributed) cache levels
+    - Tagging
+  </Accordion>
+  <Accordion title="Features only in FusionCache">
+    - [Fail-safe](/fail-safe)
+    - [Backplane](/backplane) for multi-node invalidations
+    - [Soft/hard timeouts](/timeouts)
+    - [Adaptive caching](/adaptive-caching)
+    - [Conditional refresh](/conditional-refresh)
+    - [Eager refresh](/eager-refresh)
+    - [Auto-recovery](/auto-recovery)
+    - [Multiple named caches](/named-caches)
+    - [Clear](/tagging#clearing-the-entire-cache)
+    - [Advanced logging](/logging)
+    - [Events](/events)
+    - [Background distributed operations](/background-distributed-operations)
+    - [Full OpenTelemetry support](/opentelemetry)
+    - Synchronous API (HybridCache is async-only)
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+The current Microsoft HybridCache implementation does not support multi-node invalidations. In a multi-node deployment, updating a value on one node leaves other nodes out of sync. FusionCache solves this with its [backplane](/backplane).
+</Warning>
+
+## Multi-node invalidations with the backplane
+
+Add a backplane to your FusionCache registration and multi-node invalidation works automatically through the HybridCache adapter — no code changes required in your services:
+
+```csharp
+services.AddFusionCache()
+    // SPECIFY A SERIALIZER
+    .WithSerializer(
+        new FusionCacheNewtonsoftJsonSerializer()
+    )
+    // SPECIFY A DISTRIBUTED CACHE
+    .WithDistributedCache(
+        new RedisCache(new RedisCacheOptions { Configuration = "CONNECTION STRING" })
+    )
+    // SPECIFY A BACKPLANE
+    .WithBackplane(
+        new RedisBackplane(new RedisBackplaneOptions { Configuration = "CONNECTION STRING" })
+    )
+    // ENABLE THE HYBRIDCACHE ADAPTER
+    .AsHybridCache()
+;
+```
+
+## Cache stampede across both APIs
+
+When `hybridCache.GetOrCreateAsync("foo", ...)` and `fusionCache.GetOrSet("foo", ...)` are called at the same time for the same key, FusionCache's stampede protection applies across **both** the adapter and the direct interface. Only one database call is made in total — not one per API surface.
+
+This extends to the sync/async boundary: a synchronous `fusionCache.GetOrSet(...)` and an asynchronous `hybridCache.GetOrCreateAsync(...)` are jointly protected.
+
+## Multiple HybridCache instances with keyed services
+
+The Microsoft default implementation only supports a single `HybridCache` instance. FusionCache lifts this restriction through named caches and keyed services.
+
+Register multiple named caches, each exposed as a keyed `HybridCache`:
+
+```csharp
+services.AddFusionCache()
+    .AsKeyedHybridCache("Foo");
+```
+
+Inject them with `[FromKeyedServices]`:
+
+```csharp
+public class SomeService([FromKeyedServices("Foo")] HybridCache cache)
+{
+    // ...
+}
+```
+
+Or retrieve programmatically:
+
+```csharp
+var fooCache = serviceProvider.GetRequiredKeyedService<HybridCache>("Foo");
+```
+
+To register one default `HybridCache` alongside keyed ones:
+
+```csharp
+services.AddFusionCache()
+    .AsHybridCache();           // default HybridCache
+
+services.AddFusionCache("Foo")
+    .AsKeyedHybridCache("Foo"); // keyed HybridCache
+```
+
+## Limitations
+
+The `HybridCache` API is more limited than the FusionCache API. Per-call customization is done through `HybridCacheEntryOptions` rather than `FusionCacheEntryOptions`, so FusionCache-specific per-call options (such as fail-safe settings or soft timeouts) can only be set at startup via `DefaultEntryOptions`.
+
+FusionCache automatically maps all standard `HybridCacheEntryOptions` flags to their `FusionCacheEntryOptions` equivalents. For example, `HybridCacheEntryFlags.DisableLocalCacheRead` maps to `SkipMemoryCacheRead`.

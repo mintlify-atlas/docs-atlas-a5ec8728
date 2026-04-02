@@ -1,0 +1,144 @@
+---
+title: "Tagging"
+description: "Associate tags with cache entries and evict them all at once with RemoveByTag, or clear the entire cache with Clear."
+---
+
+Tagging lets you group cache entries under one or more labels. Later, you can evict every entry sharing a tag in a single call — without needing to track individual cache keys.
+
+## Tagging entries
+
+Pass a `tags` array when setting or getting-or-setting a cache entry:
+
+```csharp
+cache.Set<int>("foo", 1, tags: ["tag-1", "tag-2"]);
+cache.Set<int>("bar", 2, tags: ["tag-2", "tag-3"]);
+cache.GetOrSet<int>("baz", _ => 3, tags: ["tag-1", "tag-3"]);
+```
+
+## Evicting by tag
+
+Call `RemoveByTag` with a tag name to logically expire every entry carrying that tag:
+
+```csharp
+cache.RemoveByTag("tag-1");
+```
+
+After this call, only `"bar"` (tagged with `"tag-2"` and `"tag-3"`) remains accessible. Both `"foo"` and `"baz"` are now considered expired.
+
+## Dynamic tags with adaptive caching
+
+When tags depend on the value being cached (for example, tags stored on the entity itself), use [adaptive caching](/adaptive-caching) to set them at runtime:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    "product:42",
+    (ctx, _) =>
+    {
+        var p = GetProductFromDb(42);
+        // SET TAGS DYNAMICALLY
+        ctx.Tags = p.Tags;
+        return p;
+    });
+```
+
+## Clearing the entire cache
+
+`Clear()` removes all entries from the cache in one call, regardless of what tags they carry:
+
+```csharp
+cache.Set("foo", 1);
+cache.Set("bar", 2, tags: ["tag-1", "tag-2"]);
+cache.Set("baz", 3);
+
+// CLEAR
+cache.Clear();
+
+// HERE maybeFoo.HasValue IS false
+var maybeFoo = cache.TryGet<int>("foo");
+```
+
+`Clear` accepts an optional `bool allowFailSafe` parameter (default `true`) that controls how entries are removed:
+
+| Call | Behaviour | Tag used internally |
+|---|---|---|
+| `Clear(true)` | **Expire all** — entries are marked expired but kept as fail-safe fallbacks | `"*"` |
+| `Clear(false)` | **Remove all** — entries are deleted permanently | `"!"` |
+
+<Note>
+When the conditions are right (no L2, no backplane, non-shared `MemoryCache`), `Clear(false)` will issue a raw `Clear()` directly on the underlying `MemoryCache` for maximum speed.
+</Note>
+
+## How tagging works internally
+
+Tagging in FusionCache uses a **client-assisted passive** design. There is no upfront cost when calling `RemoveByTag`, even against a cache with millions of entries.
+
+Here's what happens:
+
+<Steps>
+  <Step title="RemoveByTag records a timestamp">
+    `RemoveByTag("tag-1")` writes a single internal entry with the key `__fc:t:tag-1` containing the current timestamp. That's the entire write cost.
+  </Step>
+  <Step title="Each read checks the tag timestamp">
+    When an entry with tags is retrieved, FusionCache reads the expiration timestamp for each attached tag **after** fetching from L1/L2 but **before** returning the value to the caller.
+  </Step>
+  <Step title="Stale entries are hidden or re-fetched">
+    If a tag's timestamp is newer than the entry's creation time, the entry is considered logically expired:
+    - For **get-only** methods (`TryGet`, `GetOrDefault`): the entry is hidden and physically expired.
+    - For **get-set** methods (`GetOrSet`): the entry is skipped and the factory runs to produce a fresh value.
+  </Step>
+</Steps>
+
+<Tip>
+Entries without tags have **zero** extra cost. Entries that are already expired but kept as fail-safe fallbacks also have **zero** extra cost.
+</Tip>
+
+### No SELECT N+1 problem
+
+Because tags are typically shared between multiple entries, the tag timestamp is loaded once and reused for all entries carrying that tag. FusionCache also stops checking tags as soon as one of them causes an expiry, and applies internal optimizations to reduce reads further.
+
+### Works with all FusionCache features
+
+Tagging is not an isolated feature — it is built on top of FusionCache's existing infrastructure:
+
+<AccordionGroup>
+  <Accordion title="L1, L2, and backplane">
+    Eviction propagates through all configured levels. When using a backplane, nodes receiving a `RemoveByTag` notification immediately update their local L1 with the tag timestamp, avoiding an extra L2 read later.
+  </Accordion>
+  <Accordion title="Fail-safe">
+    Entries expired by a tag can still serve as fail-safe fallbacks if `Clear(true)` (the default) is used. `RemoveByTag` keeps entries accessible under fail-safe conditions.
+  </Accordion>
+  <Accordion title="Cache stampede protection">
+    If two concurrent requests need the same tag expiration data, only one load happens thanks to FusionCache's built-in stampede protection.
+  </Accordion>
+  <Accordion title="Auto-recovery">
+    Transient errors during tag propagation are handled automatically by auto-recovery, so no tag invalidation is permanently lost.
+  </Accordion>
+  <Accordion title="Named caches with shared L2">
+    The tag key includes any configured `CacheKeyPrefix`, so named caches that share the same distributed cache backend remain isolated.
+  </Accordion>
+</AccordionGroup>
+
+## TagsDefaultEntryOptions
+
+The special internal entries FusionCache writes for each tag use a separate `TagsDefaultEntryOptions` (not the common `DefaultEntryOptions`). These already have sensible defaults.
+
+If you are **not** using a backplane, cache coherency can drift until tag data expires from L1. To shorten that window, reduce `MemoryCacheDuration` for both entry and tag options:
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(options =>
+    {
+        options.DefaultEntryOptions.MemoryCacheDuration = TimeSpan.FromSeconds(5);
+        options.TagsDefaultEntryOptions.MemoryCacheDuration = TimeSpan.FromSeconds(5);
+    });
+```
+
+<Warning>
+Without a backplane, there will always be a window during which nodes are out of sync after a `RemoveByTag` call. Using a backplane is the definitive solution to cache coherence and is strongly recommended in multi-node deployments.
+</Warning>
+
+## Best practices
+
+- **Do not over-tag.** Assigning dozens of unique tags to every entry inflates the number of tag entries and increases read overhead. This is analogous to avoiding high-cardinality label values in metrics systems.
+- **Use shared tags.** Tags are most efficient when many entries share the same ones — this is also the scenario where `RemoveByTag` delivers the most value.
+- **Use the backplane.** It guarantees immediate cross-node coherence and enables an optimization where backplane notifications carry the tag timestamp directly, bypassing a future L2 read.

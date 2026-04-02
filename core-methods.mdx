@@ -1,0 +1,433 @@
+---
+title: "Core methods"
+description: "The six core operations of FusionCache — plus tagging utilities — with sync and async variants, overload patterns, and the MaybeValue<T> type."
+---
+
+FusionCache exposes six core methods: `Set`, `GetOrSet`, `GetOrDefault`, `TryGet`, `Remove`, and `Expire`. Two additional methods — `RemoveByTag` and `Clear` — handle tag-based eviction.
+
+All methods work transparently across both the memory cache (L1) and the distributed cache (L2), if configured. You don't need to change any code to add a second level — it just works.
+
+Every method is available in both a **sync** and an **async** variant.
+
+---
+
+## Set
+
+Stores a value in the cache for the specified key. If an entry already exists, it is overwritten.
+
+Use `Set` when you have a value you want to push directly into the cache — for example, after writing to a database.
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    // Use default options
+    await cache.SetAsync("foo", 42);
+
+    // Use a specific duration
+    await cache.SetAsync("foo", 42, TimeSpan.FromSeconds(30));
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    // Use default options
+    cache.Set("foo", 42);
+
+    // Use a specific duration
+    cache.Set("foo", 42, TimeSpan.FromSeconds(30));
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## GetOrSet
+
+The most important and powerful method. It tries to get the cached value and, if nothing is there (or it is expired), executes a **factory** to obtain a fresh value, stores it, and returns it.
+
+Use `GetOrSet` for the standard cache-aside pattern. Pass a factory that fetches data from your database or upstream service.
+
+<Tip>
+  `GetOrSet` also provides built-in cache stampede protection: only one factory runs per key at a time.
+</Tip>
+
+**Happy paths:**
+
+- Value is in the cache → return it immediately
+- Value is missing → call the factory, store the result, return it
+
+**When the factory fails** (exception or timeout):
+
+- Fail-safe is **disabled** → an exception is thrown
+- Fail-safe is **enabled** and stale data exists → stale data is refreshed with `FailSafeThrottleDuration` and returned
+- Fail-safe is **enabled**, no stale data, and a default value was provided → the default is stored and returned
+- Fail-safe is **enabled**, no stale data, no default value → an exception is thrown
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    // Get from cache or call the factory
+    var foo = await cache.GetOrSetAsync<int>(
+        "foo",
+        async _ => await GetFooFromDbAsync()
+    );
+
+    // With an explicit duration of 1 min
+    var foo = await cache.GetOrSetAsync<int>(
+        "foo",
+        async _ => await GetFooFromDbAsync(),
+        TimeSpan.FromMinutes(1)
+    );
+
+    // With a setup lambda (starts from DefaultEntryOptions)
+    var foo = await cache.GetOrSetAsync<int>(
+        "foo",
+        async _ => await GetFooFromDbAsync(),
+        options => options.SetDuration(TimeSpan.FromMinutes(1))
+    );
+
+    // With fail-safe: stale data used for 30 sec, max 1 hour
+    var foo = await cache.GetOrSetAsync<int>(
+        "foo",
+        async _ => await GetFooFromDbAsync(),
+        options => options
+            .SetDuration(TimeSpan.FromMinutes(1))
+            .SetFailSafe(true, TimeSpan.FromHours(1), TimeSpan.FromSeconds(30))
+    );
+
+    // With fail-safe and a default value if no stale data exists
+    var foo = await cache.GetOrSetAsync<int>(
+        "foo",
+        async _ => await GetFooFromDbAsync(),
+        42,
+        options => options
+            .SetDuration(TimeSpan.FromMinutes(1))
+            .SetFailSafe(true, TimeSpan.FromHours(1), TimeSpan.FromSeconds(30))
+    );
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    // Get from cache or call the factory
+    var foo = cache.GetOrSet<int>(
+        "foo",
+        _ => GetFooFromDb()
+    );
+
+    // With an explicit duration of 1 min
+    var foo = cache.GetOrSet<int>(
+        "foo",
+        _ => GetFooFromDb(),
+        TimeSpan.FromMinutes(1)
+    );
+
+    // With a setup lambda (starts from DefaultEntryOptions)
+    var foo = cache.GetOrSet<int>(
+        "foo",
+        _ => GetFooFromDb(),
+        options => options.SetDuration(TimeSpan.FromMinutes(1))
+    );
+
+    // With fail-safe: stale data used for 30 sec, max 1 hour
+    var foo = cache.GetOrSet<int>(
+        "foo",
+        _ => GetFooFromDb(),
+        options => options
+            .SetDuration(TimeSpan.FromMinutes(1))
+            .SetFailSafe(true, TimeSpan.FromHours(1), TimeSpan.FromSeconds(30))
+    );
+
+    // If DefaultEntryOptions already has fail-safe enabled:
+    var foo = cache.GetOrSet<int>("foo", _ => GetFooFromDb(), 42);
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## GetOrDefault
+
+Gets the value in the cache for the specified key. If nothing is there, returns a default value. **Nothing is written to the cache.**
+
+Use `GetOrDefault` when you want to read from the cache without changing its state — for example, reading optional user preferences.
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    // Returns 42 if found, otherwise returns 42 (the supplied default)
+    var foo = await cache.GetOrDefaultAsync("foo", 42);
+
+    // Returns the type's default value (0 for int) if not found
+    var foo = await cache.GetOrDefaultAsync<int>("foo");
+
+    // Useful for feature flags with a safe default
+    var enableUnicorns = await cache.GetOrDefaultAsync<bool>("flags.unicorns", false);
+
+    // false is the default for bool, so this is equivalent
+    var enableUnicorns = await cache.GetOrDefaultAsync<bool>("flags.unicorns");
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    // Returns 42 if found, otherwise returns 42 (the supplied default)
+    var foo = cache.GetOrDefault("foo", 42);
+
+    // Call immediately after: returns 21 because nothing was set
+    var foo = cache.GetOrDefault("foo", 21);
+
+    // Returns the type's default value (0 for int) if not found
+    var foo = cache.GetOrDefault<int>("foo");
+
+    // Useful for feature flags with a safe default
+    var enableUnicorns = cache.GetOrDefault<bool>("flags.unicorns", false);
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## TryGet
+
+Checks whether a value is in the cache and, if so, returns it — all in a single call. **Nothing is written to the cache.**
+
+Use `TryGet` when you need to distinguish between "the value `0` was cached" and "nothing was cached". With `GetOrDefault`, both cases return `0` for an `int`, which is ambiguous.
+
+The return type is `MaybeValue<T>`. See the [MaybeValue\<T\>](#maybevalue-t) section below.
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    var maybeFoo = await cache.TryGetAsync<int>("foo");
+
+    if (maybeFoo.HasValue)
+    {
+        // Value was in the cache
+        var result = maybeFoo.Value;
+    }
+    else
+    {
+        // Value was not in the cache
+    }
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    var maybeFoo = cache.TryGet<int>("foo");
+
+    if (maybeFoo.HasValue)
+    {
+        // Value was in the cache
+        var result = maybeFoo.Value;
+    }
+    else
+    {
+        // Value was not in the cache
+    }
+
+    // Get the value or a fallback without checking HasValue
+    var result = maybeFoo.GetValueOrDefault(42);
+
+    // Implicit conversion — throws InvalidOperationException if no value
+    int result = maybeFoo;
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  FusionCache uses `MaybeValue<T>` instead of a `bool TryGet(out T value)` signature because .NET does not allow `out` parameters on async methods. This keeps sync and async variants identical in shape.
+</Note>
+
+---
+
+## Remove
+
+Removes the entry for the specified key. If no entry exists, nothing happens.
+
+Use `Remove` when you want to completely delete a cache entry — for example, after deleting a record from the database.
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    await cache.SetAsync("foo", 42);
+
+    // Removes the entry
+    await cache.RemoveAsync("foo");
+
+    // No-op: entry is already gone
+    await cache.RemoveAsync("foo");
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    cache.Set("foo", 42);
+
+    // Removes the entry
+    cache.Remove("foo");
+
+    // No-op: entry is already gone
+    cache.Remove("foo");
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Expire
+
+Marks a cache entry as **logically expired** without removing it entirely. The value remains available as a fallback if a later call opts into stale data.
+
+**`Remove` vs `Expire`:**
+
+- `Remove` — physically deletes the entry
+- `Expire` — marks the entry as logically expired; it stays available as a fallback for callers that accept stale data
+
+To accept a stale value in a later call, set the appropriate option on `FusionCacheEntryOptions`:
+
+- Read-only methods (`TryGet`, `GetOrDefault`): `SetAllowStaleOnReadOnly(true)`
+- Read-write methods (`GetOrSet`): `SetFailSafe(true)`
+
+<Tabs>
+  <Tab title="Async">
+    ```csharp
+    await cache.SetAsync("foo", 42, opt => opt.SetDuration(TimeSpan.FromSeconds(10)).SetFailSafe(true));
+
+    await cache.ExpireAsync("foo");
+
+    // Returns 0 — entry is logically expired, stale not allowed
+    var foo = await cache.GetOrDefaultAsync<int>("foo");
+
+    // Returns 42 — stale data explicitly allowed
+    var foo = await cache.GetOrDefaultAsync<int>("foo", opt => opt.SetAllowStaleOnReadOnly(true));
+    ```
+  </Tab>
+  <Tab title="Sync">
+    ```csharp
+    cache.Set("foo", 42, opt => opt.SetDuration(TimeSpan.FromSeconds(10)).SetFailSafe(true));
+
+    cache.Expire("foo");
+
+    // Returns 0 — entry is logically expired, stale not allowed
+    var foo = cache.GetOrDefault<int>("foo");
+
+    // Returns 42 — stale data explicitly allowed
+    var foo = cache.GetOrDefault<int>("foo", opt => opt.SetAllowStaleOnReadOnly(true));
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## RemoveByTag
+
+Removes or expires all entries tagged with the specified tag. Whether each entry is expired or fully removed depends on whether fail-safe was enabled when the entry was saved.
+
+```csharp
+// Tag an entry at write time
+cache.Set("product:42", product, tags: ["product", "category:electronics"]);
+
+// Remove all entries tagged with "product"
+cache.RemoveByTag("product");
+
+// Remove entries matching multiple tags
+cache.RemoveByTag(new[] { "product", "category:electronics" });
+```
+
+---
+
+## Clear
+
+Expires or removes all entries in the cache. Works in all scenarios: L1-only, L1+L2, shared caches, and caches with a key prefix.
+
+```csharp
+// Expire all entries (allows fail-safe fallback later)
+cache.Clear(allowFailSafe: true);
+
+// Remove all entries permanently
+cache.Clear(allowFailSafe: false);
+```
+
+---
+
+## Common overloads
+
+Every method that accepts a `FusionCacheEntryOptions` has four overload styles:
+
+<AccordionGroup>
+  <Accordion title="Nothing — use DefaultEntryOptions as-is">
+    No options argument. The `DefaultEntryOptions` object is used directly, with no allocation.
+
+    ```csharp
+    cache.Set<int>("foo", 42);
+    ```
+  </Accordion>
+  <Accordion title="Options — pass a FusionCacheEntryOptions instance">
+    You create and pass an instance directly. It is used as-is; `DefaultEntryOptions` is **not** consulted.
+
+    ```csharp
+    var opts = new FusionCacheEntryOptions { Duration = TimeSpan.FromMinutes(5) };
+    cache.Set<int>("foo", 42, opts);
+    ```
+  </Accordion>
+  <Accordion title="Setup action — lambda starting from DefaultEntryOptions">
+    FusionCache duplicates `DefaultEntryOptions` and passes the copy to your lambda. Use the fluent API to change what you need.
+
+    ```csharp
+    cache.Set<int>(
+        "foo",
+        42,
+        options => options.SetDuration(TimeSpan.FromMinutes(2)).SetFailSafe(true)
+    );
+    ```
+  </Accordion>
+  <Accordion title="Duration — shorthand for changing only the duration">
+    A convenience overload equivalent to the setup action, but for the common case of changing only the duration.
+
+    ```csharp
+    cache.Set<int>("foo", 42, TimeSpan.FromMinutes(2));
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## MaybeValue\<T\>
+
+`MaybeValue<T>` is similar to `Nullable<T>` in .NET, but works for both value types and reference types.
+
+| Member | Description |
+|--------|-------------|
+| `HasValue` | `true` if a value is present |
+| `Value` | The value itself — throws `InvalidOperationException` if `HasValue` is `false` |
+| `GetValueOrDefault()` | Returns the value or the type's default if not present |
+| `GetValueOrDefault(T fallback)` | Returns the value or the specified fallback if not present |
+
+`MaybeValue<T>` is implicitly convertible to and from `T`, so you can assign it directly — but accessing the value without checking `HasValue` first will throw if there is no value.
+
+```csharp
+var maybeFoo = cache.TryGet<int>("foo");
+
+// Safe access
+if (maybeFoo.HasValue)
+    Console.WriteLine(maybeFoo.Value);
+
+// With fallback
+var result = maybeFoo.GetValueOrDefault(42);
+
+// Implicit conversion (throws if no value)
+int result = maybeFoo;
+```
+
+FusionCache uses `MaybeValue<T>` in two places:
+
+1. As the return type of `TryGet` and `TryGetAsync`
+2. As the type of the `failSafeDefaultValue` parameter in `GetOrSet` and `GetOrSetAsync`, so a single parameter can express both "no value" and an actual default
+
+---
+
+## Why no `Get<T>`?
+
+`GetOrDefault` fills the role that a plain `Get<T>` would play, but with an explicit name that makes the behavior clear. A method named `Get<T>` would leave two questions unanswered:
+
+1. What does it return when there is no value? An exception? A default?
+2. If it returns `null` or `0`, does that mean "nothing was cached" or "`null`/`0` was cached"?
+
+By offering `GetOrDefault<T>` (returns a default, nothing written to cache) and `TryGet<T>` (returns a `MaybeValue<T>` that distinguishes presence from absence), FusionCache removes the ambiguity.

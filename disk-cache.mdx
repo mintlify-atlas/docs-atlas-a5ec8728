@@ -1,0 +1,88 @@
+---
+title: "Disk cache"
+description: "Use a local SQLite-based IDistributedCache implementation as an L2 cache when a networked distributed cache is unavailable or unnecessary."
+---
+
+FusionCache uses `IDistributedCache` as its L2 interface. In most production setups that L2 is a Redis or Memcached instance, but there are scenarios where a networked cache is not available — or simply not needed:
+
+- **Mobile apps** that must work offline and keep all data self-contained.
+- **Desktop applications** that benefit from a warm cache across restarts without any server dependency.
+- **Development and testing** environments where spinning up Redis adds friction.
+- **Single-node services** that want faster cold starts without the operational overhead of a separate cache server.
+
+In these cases, a local file-based `IDistributedCache` implementation fills the role of L2 while keeping everything on the local machine.
+
+## Why SQLite?
+
+A disk-based cache needs to handle concurrent reads and writes safely, survive process restarts, and avoid data corruption. That description matches a database exactly — just a lightweight one.
+
+[SQLite](https://www.sqlite.org/) is a natural fit:
+
+- Fully transactional — no data corruption on crashes or unexpected shutdowns.
+- Faster than raw file I/O in many workloads.
+- Billions of production deployments across mobile, embedded, and desktop platforms.
+- Tiny binary footprint with a public domain license.
+
+## Available package
+
+The community-maintained [NeoSmart.Caching.Sqlite](https://www.nuget.org/packages/NeoSmart.Caching.Sqlite/) NuGet package provides a `SqliteCache` class that implements `IDistributedCache` using SQLite. It supports:
+
+- Native sync **and** async implementations (no async-over-sync wrappers).
+- Connection pooling to minimise allocations and GC pressure.
+- `CancellationToken` support for clean shutdown handling.
+
+## Setup
+
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    dotnet add package NeoSmart.Caching.Sqlite
+    ```
+  </Step>
+  <Step title="Register FusionCache with the SQLite distributed cache">
+    Pass a `SqliteCache` instance directly to FusionCache:
+
+    ```csharp
+    services.AddFusionCache()
+        .WithSerializer(
+            new FusionCacheNewtonsoftJsonSerializer()
+        )
+        .WithDistributedCache(
+            new SqliteCache(new SqliteCacheOptions { CachePath = "CACHE PATH" })
+        )
+    ;
+    ```
+
+    Alternatively, register `SqliteCache` as the `IDistributedCache` implementation first, then tell FusionCache to pick it up:
+
+    ```csharp
+    // REGISTER SQLITE AS THE IDistributedCache IMPL
+    services.AddSqliteCache(options => {
+        options.CachePath = "CACHE PATH";
+    });
+
+    services.AddFusionCache()
+        .WithSerializer(
+            new FusionCacheNewtonsoftJsonSerializer()
+        )
+        // USE THE REGISTERED IDistributedCache IMPL
+        .WithRegisteredDistributedCache()
+    ;
+    ```
+  </Step>
+</Steps>
+
+## Trade-offs vs a networked distributed cache
+
+<CardGroup cols={2}>
+  <Card title="Advantages" icon="circle-check">
+    No external server to deploy or manage. Works offline. Survives process restarts — data persists on disk. Zero network latency.
+  </Card>
+  <Card title="Limitations" icon="circle-exclamation">
+    Not shared across multiple nodes. Not suitable for horizontal scaling scenarios where cache coherency across machines is required. Disk I/O is slower than in-memory Redis operations under high throughput.
+  </Card>
+</CardGroup>
+
+<Note>
+Because a SQLite cache is node-local, it does not benefit from a FusionCache [backplane](/backplane). There is no way to notify other nodes of invalidations when each node has its own independent copy of the cache. For multi-node deployments, use a networked distributed cache such as Redis.
+</Note>

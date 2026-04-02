@@ -1,0 +1,151 @@
+---
+title: "Adaptive caching"
+description: "Adjust cache entry options at runtime based on the value being cached, so TTL, tags, and other settings can depend on the data itself."
+---
+
+Normally when you call `GetOrSet` you provide both a factory and entry options upfront. But sometimes the ideal cache duration — or the tags to apply — cannot be known until the factory has actually produced the value.
+
+Adaptive caching solves this: it lets you inspect the factory result and adjust entry options before FusionCache stores the entry.
+
+## How it works
+
+`GetOrSet` exposes two factory signatures. The standard one receives only a `CancellationToken`:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    $"product:{id}",
+    ct => GetProductFromDb(id, ct),
+    options => options.SetDuration(TimeSpan.FromMinutes(1)) // FIXED: 1 MIN
+);
+```
+
+The adaptive signature adds a `FusionCacheFactoryExecutionContext<T>` parameter. You can read and modify `ctx.Options` freely inside the factory:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    $"product:{id}",
+    (ctx, ct) => {
+        var product = GetProductFromDb(id, ct);
+
+        if (product is null) {
+            // CACHE null FOR 5 minutes
+            ctx.Options.Duration = TimeSpan.FromMinutes(5);
+        } else if (product.LastUpdatedAt > DateTime.UtcNow.AddDays(-1)) {
+            // CACHE PRODUCTS UPDATED IN THE LAST DAY FOR 1 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(1);
+        } else if (product.LastUpdatedAt > DateTime.UtcNow.AddDays(-10)) {
+            // CACHE PRODUCTS UPDATED IN THE LAST 10 DAYS FOR 10 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(10);
+        } else {
+            // CACHE ANY OLDER PRODUCT FOR 30 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(30);
+        }
+
+        return product;
+    },
+    options => options.SetDuration(TimeSpan.FromMinutes(1)) // DEFAULT: 1 MIN
+);
+```
+
+The options passed at the call site (`options => options.SetDuration(...)`) still serve as the fallback for when the factory is **not** called (i.e., when a valid cached entry already exists). FusionCache automatically protects the global `DefaultEntryOptions` from mutation — modifications to `ctx.Options` are always scoped to the current factory execution.
+
+## Common use cases
+
+<AccordionGroup>
+  <Accordion title="TTL based on entity age">
+    Cache freshly-updated records for a short duration and older, stable records for longer — without any external configuration.
+
+    ```csharp
+    (ctx, ct) => {
+        var article = GetArticleFromDb(id, ct);
+
+        ctx.Options.Duration = article.PublishedAt > DateTime.UtcNow.AddDays(-1)
+            ? TimeSpan.FromSeconds(30)   // recent: may still be edited
+            : TimeSpan.FromMinutes(10);  // old: very unlikely to change
+
+        return article;
+    }
+    ```
+  </Accordion>
+  <Accordion title="TTL from an HTTP Cache-Control header">
+    When the data source is an HTTP API, use the `max-age` directive from the response's `Cache-Control` header as the cache duration:
+
+    ```csharp
+    (ctx, ct) => {
+        var response = await httpClient.GetAsync(url, ct);
+        var maxAge = response.Headers.CacheControl?.MaxAge;
+
+        if (maxAge.HasValue)
+            ctx.Options.Duration = maxAge.Value;
+
+        return await response.Content.ReadFromJsonAsync<MyData>(ct);
+    }
+    ```
+  </Accordion>
+  <Accordion title="Auth token TTL from the token itself">
+    Cache tokens for exactly as long as they are valid by reading the expiration claim directly:
+
+    ```csharp
+    (ctx, ct) => {
+        var token = GetTokenFromService(ct);
+        ctx.Options.Duration = token.ExpiresAt - DateTime.UtcNow;
+        return token;
+    }
+    ```
+  </Accordion>
+  <Accordion title="Dynamic tags from the entity">
+    When tags live on the entity rather than the call site, assign them via `ctx.Tags`:
+
+    ```csharp
+    (ctx, ct) =>
+    {
+        var product = GetProductFromDb(id, ct);
+        ctx.Tags = product.Tags;
+        return product;
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Skipping cache writes
+
+Set `SkipMemoryCacheWrite` and/or `SkipDistributedCacheWrite` on `ctx.Options` to prevent FusionCache from storing the returned value at all. This is useful for volatile data that should never be served stale:
+
+```csharp
+var product = cache.GetOrSet<Product>(
+    $"product:{id}",
+    (ctx, ct) => {
+        var product = GetProductFromDb(id, ct);
+
+        if (product.IsFlashSale) {
+            // FLASH-SALE PRODUCTS CHANGE PRICE AND STOCK CONSTANTLY
+            // SO WE AVOID CACHING THEM TO PREVENT SERVING STALE DATA
+            ctx.Options.SkipMemoryCacheWrite = true;
+            ctx.Options.SkipDistributedCacheWrite = true;
+        } else if (product is null) {
+            // CACHE null FOR 5 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(5);
+        } else if (product.LastUpdatedAt > DateTime.UtcNow.AddDays(-1)) {
+            // CACHE PRODUCTS UPDATED IN THE LAST DAY FOR 1 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(1);
+        } else if (product.LastUpdatedAt > DateTime.UtcNow.AddDays(-10)) {
+            // CACHE PRODUCTS UPDATED IN THE LAST 10 DAYS FOR 10 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(10);
+        } else {
+            // CACHE ANY OLDER PRODUCT FOR 30 MIN
+            ctx.Options.Duration = TimeSpan.FromMinutes(30);
+        }
+
+        return product;
+    },
+    options => options.SetDuration(TimeSpan.FromMinutes(1)) // DEFAULT: 1 MIN
+);
+```
+
+## Timeouts and background factory execution
+
+Adaptive caching is fully compatible with [soft and hard timeouts](/timeouts). When a factory times out and continues running in the background, any `ctx.Options` mutations made before the timeout was hit are still applied when the background execution completes and the entry is stored.
+
+<Note>
+Modifying options that only affect factory execution itself — such as `FactorySoftTimeout` — after the factory has already run has no practical effect. All other options (`Duration`, `Priority`, `SkipMemoryCacheWrite`, `Tags`, etc.) work as expected regardless of whether the factory ran inline or in the background.
+</Note>

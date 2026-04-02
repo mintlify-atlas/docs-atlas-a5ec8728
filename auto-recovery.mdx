@@ -1,0 +1,95 @@
+---
+title: "Auto-Recovery"
+description: "FusionCache automatically detects and recovers from transient failures in the distributed cache and backplane, keeping all nodes in sync."
+---
+
+The distributed cache and backplane are network-dependent components. Transient failures — a brief network disruption, a Redis restart, a topology change — can cause:
+
+- Cache entries that weren't saved to L2 (distributed cache)
+- Backplane notifications that weren't delivered, leaving other nodes with stale L1 data
+
+Without intervention, these failures cause silent inconsistencies. **Auto-Recovery** handles them automatically, without any code changes.
+
+## How it works
+
+When a distributed cache write or backplane notification fails, FusionCache places the pending operation in an internal **auto-recovery queue**. A background process periodically retries items in the queue once the component becomes responsive again.
+
+Auto-recovery is built into FusionCache itself — not into any specific distributed cache or backplane implementation — so it works with any backend automatically.
+
+<Info>
+Auto-recovery is enabled by default (`EnableAutoRecovery = true`). No setup is required.
+</Info>
+
+## Conflict resolution
+
+Auto-recovery handles complex scenarios safely:
+
+- **Duplicate operations for the same key**: only the most recent item is kept in the queue — writing old data after newer data would be wrong
+- **Incoming backplane notification while a recovery item is queued**: if the incoming notification is newer, the queued item is discarded and the local cache is updated from the distributed one; if the queued item is newer, the incoming notification is ignored and the queued item is processed
+- **Stale queue items**: entries in the recovery queue that have since expired are automatically cleaned up — there is no point retrying a write for data that is no longer valid
+
+## Configuration
+
+These options on `FusionCacheOptions` control auto-recovery behavior:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `EnableAutoRecovery` | `bool` | `true` | Enable or disable the auto-recovery feature entirely. |
+| `AutoRecoveryDelay` | `TimeSpan` | `2s` | How long to wait before processing the queue after a failure, to handle backpressure. |
+| `AutoRecoveryMaxItems` | `int?` | `null` | Maximum items in the recovery queue. Helps bound memory in extreme failure scenarios. |
+| `AutoRecoveryMaxRetryCount` | `int?` | `null` | Maximum retries per item before it is discarded. By default items are retried indefinitely until they succeed or expire. |
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(opt =>
+    {
+        opt.EnableAutoRecovery = true;
+        opt.AutoRecoveryDelay = TimeSpan.FromSeconds(5);
+        opt.AutoRecoveryMaxItems = 1000;
+    });
+```
+
+## Circuit breakers
+
+When a distributed component is unhealthy, continuing to attempt operations wastes resources and slows responses. Circuit breakers pause attempts for a configurable duration, letting the component recover gracefully:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `DistributedCacheCircuitBreakerDuration` | `TimeSpan` | none | How long to pause distributed cache operations after a failure. |
+| `BackplaneCircuitBreakerDuration` | `TimeSpan` | none | How long to pause backplane operations after a failure. |
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(opt =>
+    {
+        opt.DistributedCacheCircuitBreakerDuration = TimeSpan.FromSeconds(10);
+        opt.BackplaneCircuitBreakerDuration = TimeSpan.FromSeconds(10);
+    });
+```
+
+<Tip>
+Circuit breakers work alongside auto-recovery: the circuit breaker pauses new operations, while auto-recovery retries the queued ones once the circuit closes.
+</Tip>
+
+## What auto-recovery covers
+
+Auto-recovery works for all combinations of components:
+
+- L2 (distributed cache) only — failed writes are retried
+- Backplane only — failed notifications are retried
+- L2 + Backplane — a failed L2 write suppresses the backplane notification (correctly), and both are retried together once the components are back
+
+<CardGroup cols={2}>
+  <Card title="Cache Levels (L1+L2)" icon="layer-group" href="/cache-levels">
+    Learn about the distributed cache and how L2 works.
+  </Card>
+  <Card title="Backplane" icon="arrows-rotate" href="/backplane">
+    Real-time sync across nodes via the backplane.
+  </Card>
+  <Card title="Fail-Safe" icon="life-ring" href="/fail-safe">
+    Use stale entries as a fallback during failures.
+  </Card>
+  <Card title="Options Reference" icon="sliders" href="/options">
+    Full reference for all auto-recovery options.
+  </Card>
+</CardGroup>

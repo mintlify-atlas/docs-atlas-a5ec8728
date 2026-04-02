@@ -1,0 +1,321 @@
+---
+title: "Dependency injection & builder"
+description: "Register FusionCache with .NET dependency injection, configure it with the fluent builder API, use keyed services, and work with named caches."
+---
+
+FusionCache has first-class support for .NET dependency injection (DI). Registration is a single line, and a rich builder API lets you configure every component — options, distributed cache, serializer, backplane, plugins — using a fluent interface.
+
+---
+
+## Basic registration
+
+Add FusionCache to your DI container in your startup code:
+
+```csharp
+services.AddFusionCache();
+```
+
+This registers FusionCache with default settings using only an in-memory L1 cache. You can then inject `IFusionCache` anywhere:
+
+```csharp
+public class MyController : Controller
+{
+    private readonly IFusionCache _cache;
+
+    public MyController(IFusionCache cache)
+    {
+        _cache = cache;
+    }
+
+    [Route("product/{id:int}")]
+    public IActionResult Product(int id)
+    {
+        var product = _cache.GetOrSet<Product>(
+            $"product:{id}",
+            _ => GetProductFromDb(id),
+            TimeSpan.FromSeconds(30)
+        );
+
+        return View(product);
+    }
+}
+```
+
+---
+
+## Builder API
+
+`services.AddFusionCache()` returns an `IFusionCacheBuilder`. All configuration is done by chaining extension methods on this builder.
+
+### Configure cache-wide options
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(opt =>
+    {
+        opt.AutoRecoveryMaxItems = 123;
+    });
+```
+
+### Configure default entry options
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(30);
+        opt.FactorySoftTimeout = TimeSpan.FromMilliseconds(100);
+    });
+```
+
+### Combine them — they chain fluently
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(opt =>
+    {
+        opt.AutoRecoveryMaxItems = 123;
+    })
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(30);
+        opt.FactorySoftTimeout = TimeSpan.FromMilliseconds(100);
+    });
+```
+
+---
+
+## Adding components
+
+FusionCache uses a consistent pattern for each component. For every component type, you can:
+
+- Provide an **instance** directly
+- Provide a **factory** (receiving `IServiceProvider`) that builds the instance
+- Tell FusionCache to use what is **registered** in the DI container
+- Tell FusionCache to **try** to use what is registered (gracefully skips if absent)
+
+### Distributed cache and serializer
+
+```csharp
+// Direct instance
+services.AddFusionCache()
+    .WithSerializer(
+        new FusionCacheNewtonsoftJsonSerializer()
+    )
+    .WithDistributedCache(
+        new RedisCache(new RedisCacheOptions { Configuration = "CONNECTION STRING" })
+    );
+```
+
+```csharp
+// Factory (useful when connection string comes from configuration)
+services.AddFusionCache()
+    .WithDistributedCache(serviceProvider => new RedisCache(new RedisCacheOptions
+    {
+        Configuration = serviceProvider.GetService<MyConfigStuff>().RedisConfig
+    }));
+```
+
+```csharp
+// Use what is already registered in DI
+services.AddStackExchangeRedisCache(opt => { opt.Configuration = "CONNECTION STRING"; });
+
+services.AddFusionCache()
+    .WithRegisteredDistributedCache();
+```
+
+The distributed cache requires a serializer. If a serializer is not found, FusionCache throws an exception by default. The `WithDistributedCache` and `WithRegisteredDistributedCache` methods accept optional parameters to control this:
+
+- `throwIfMissingSerializer` (default: `true`) — throw if no serializer is configured
+- `ignoreMemoryDistributedCache` (default: `true`) — ignore `MemoryDistributedCache`, which ASP.NET MVC registers automatically and is not a real distributed cache
+
+### Backplane
+
+```csharp
+// Direct instance
+services.AddFusionCache()
+    .WithBackplane(new RedisBackplane(new RedisBackplaneOptions
+    {
+        Configuration = "CONNECTION_STRING_HERE"
+    }));
+```
+
+```csharp
+// Use what is registered in DI
+services.AddFusionCacheStackExchangeRedisBackplane(opt =>
+{
+    opt.Configuration = "CONNECTION_STRING_HERE";
+});
+
+services.AddFusionCache()
+    .WithRegisteredBackplane();
+```
+
+### Plugins
+
+Plugins work the same way, but since multiple plugins can be added, some methods work in plural:
+
+```csharp
+// Add all registered IFusionCachePlugin services
+services.AddFusionCache()
+    .WithAllRegisteredPlugins();
+
+// Add a specific plugin directly
+services.AddFusionCache()
+    .WithPlugin(new MyPlugin());
+```
+
+You can call `WithPlugin(...)` multiple times to add several plugins.
+
+### Memory cache
+
+```csharp
+// Use the registered IMemoryCache
+services.AddFusionCache()
+    .WithRegisteredMemoryCache();
+
+// Try to use the registered IMemoryCache (no error if absent)
+services.AddFusionCache()
+    .TryWithRegisteredMemoryCache();
+```
+
+### Post-setup customization
+
+For scenarios that require custom logic after the instance is created:
+
+```csharp
+services.AddFusionCache()
+    .WithPostSetup((serviceProvider, cache) =>
+    {
+        // Additional setup logic here
+    });
+```
+
+---
+
+## Auto-setup
+
+If you want FusionCache to automatically discover and use whatever is registered in the DI container, use `TryWithAutoSetup()`:
+
+```csharp
+services.AddFusionCache()
+    .TryWithAutoSetup();
+```
+
+`TryWithAutoSetup()` will try to find and use:
+
+- A registered `ILogger<FusionCache>`
+- A registered `IMemoryCache`
+- A registered `IDistributedCache` and `IFusionCacheSerializer` (both required for L2)
+- A registered `IFusionCacheBackplane`
+- All registered `IFusionCachePlugin` services
+
+<Warning>
+  `TryWithAutoSetup()` trades explicit control for convenience. If a component is registered but misconfigured, the failure may be harder to diagnose than with explicit wiring.
+</Warning>
+
+---
+
+## Keyed services (.NET 8+)
+
+Since .NET 8, the DI container supports keyed services — multiple services of the same interface registered under different keys. FusionCache supports this natively for both registering and consuming keyed components.
+
+### Registering a named cache as a keyed service
+
+```csharp
+services.AddFusionCache("MyCache")
+    .AsKeyedServiceByCacheName();
+```
+
+### Resolving via IFusionCacheProvider
+
+```csharp
+app.MapGet("/foo", (IFusionCacheProvider cacheProvider) =>
+{
+    var cache = cacheProvider.GetCache("MyCache");
+    cache.Set("cache-key", 42);
+});
+```
+
+### Resolving via [FromKeyedServices]
+
+```csharp
+app.MapGet("/foo", ([FromKeyedServices("MyCache")] IFusionCache cache) =>
+{
+    cache.Set("cache-key", 42);
+});
+```
+
+You can also use a custom service key (not limited to strings):
+
+```csharp
+services.AddFusionCache("MyCache")
+    .AsKeyedService(myCustomKey);
+```
+
+### Consuming keyed components
+
+You can also register components (backplane, serializer, distributed cache, etc.) as keyed services and have FusionCache pick them up by key:
+
+```csharp
+// Use the backplane registered with the cache name as the service key
+services.AddFusionCache("MyCache")
+    .WithRegisteredKeyedBackplaneByCacheName();
+
+// Use a component registered with a specific key
+services.AddFusionCache("MyCache")
+    .WithRegisteredKeyedBackplane("my-backplane-key");
+```
+
+This pattern is available for all building blocks: logger, memory cache, memory locker, distributed cache, serializer, backplane, and plugins.
+
+---
+
+## Named caches with IFusionCacheProvider
+
+When you need multiple independent caches in the same application, use named caches. Register each with a unique name:
+
+```csharp
+services.AddFusionCache("ProductsCache")
+    .WithDefaultEntryOptions(opt => opt.Duration = TimeSpan.FromMinutes(5));
+
+services.AddFusionCache("SessionsCache")
+    .WithDefaultEntryOptions(opt => opt.Duration = TimeSpan.FromMinutes(30));
+```
+
+Resolve them by name using `IFusionCacheProvider`:
+
+```csharp
+public class MyService
+{
+    private readonly IFusionCache _productsCache;
+    private readonly IFusionCache _sessionsCache;
+
+    public MyService(IFusionCacheProvider cacheProvider)
+    {
+        _productsCache = cacheProvider.GetCache("ProductsCache");
+        _sessionsCache = cacheProvider.GetCache("SessionsCache");
+    }
+}
+```
+
+Use `GetCacheOrNull(name)` if you want a nullable result rather than an exception when a cache with that name is not registered.
+
+<Tip>
+  When using named caches, set a `CacheKeyPrefix` (for example `"ProductsCache:"`) on each cache to avoid key collisions when multiple caches share the same distributed backend.
+</Tip>
+
+---
+
+## Choosing between IFusionCacheProvider and [FromKeyedServices]
+
+Both approaches resolve named caches, but they serve different use cases:
+
+| | `IFusionCacheProvider` | `[FromKeyedServices]` |
+|---|---|---|
+| Style | Programmatic | Declarative |
+| Dynamic selection | Yes — you can apply logic to pick the name | No — name is fixed at compile time |
+| Null fallback | `GetCacheOrNull()` available | Not available |
+| Requires .NET 8+ | No | Yes |
+
+You can mix both approaches freely within the same application.

@@ -1,0 +1,603 @@
+---
+title: "Step-by-step guide"
+description: "A practical walkthrough showing how to evolve from a bare database call to a fully resilient, multi-node caching setup with FusionCache."
+---
+
+## The scenario
+
+Imagine a simple ASP.NET Core service that handles requests for product information by querying a database. To make things concrete, observe the service over a **10-minute period** with the following characteristics:
+
+- **1,000 different products** requested every 10 seconds
+- **100 concurrent requests** per product
+- **100 ms** average database response time, with occasional peaks of **1 second**
+- Service deployed on **3 nodes**
+- Database is sometimes fast, sometimes slow, and sometimes completely down
+
+This scenario is exaggerated on purpose — real databases don't go down for 3 minutes out of 10 — but it makes the impact of each improvement easy to see.
+
+<Note>
+  The examples below use the sync programming model for clarity. The async model works identically — just add `await` and call the `Async` variants of each method.
+</Note>
+
+---
+
+## Step 0: No cache — bare database calls
+
+The starting point is a controller action that calls the database directly:
+
+```csharp
+public Product GetProductFromDb(int id) {
+    // YOUR DATABASE CALL HERE
+}
+```
+
+```csharp
+[HttpGet("product/{id}")]
+public ActionResult<Product> GetProduct(int id)
+{
+    var product = GetProductFromDb(id);
+
+    if (product is null)
+        return NotFound();
+
+    return product;
+}
+```
+
+**Result**: `1,000 products × 100 concurrent requests × 3 nodes = 300,000 requests per 10 seconds`, or **18,000,000 database queries in 10 minutes**.
+
+Every time the database is slow or down, the service is slow or down too. There is nothing between them.
+
+---
+
+## Step 1: Add IMemoryCache
+
+Register a memory cache and use `GetOrCreate` with a 1-minute duration:
+
+```csharp
+public void ConfigureServices(IServiceCollection services)
+{
+    services.AddMemoryCache();
+}
+```
+
+```csharp
+public class MyController : Controller
+{
+    private IMemoryCache _cache;
+
+    public MyController(IMemoryCache cache)
+    {
+        _cache = cache;
+    }
+
+    [HttpGet("product/{id}")]
+    public ActionResult<Product> GetProduct(int id)
+    {
+        var product = _cache.GetOrCreate<Product>(
+            $"product:{id}",
+            entry => {
+                entry.SetAbsoluteExpiration(TimeSpan.FromMinutes(1));
+                return GetProductFromDb(id);
+            }
+        );
+
+        if (product is null)
+            return NotFound();
+
+        return product;
+    }
+}
+```
+
+**Result**: Each node caches each product for 1 minute. Total database queries drop to **12,000,000** (down from 18,000,000).
+
+However, two serious problems remain:
+
+1. **Cache stampede**: when a cached value expires, all 100 concurrent requests for that product hit the database simultaneously. Only one needs to — the rest could wait for that result.
+2. **No resiliency**: during the 3 minutes the database is down, every request still attempts to call it, resulting in 9,000,000 wasted failed requests.
+
+---
+
+## Step 2: Switch to FusionCache
+
+FusionCache solves the cache stampede problem automatically. Replace `IMemoryCache` with `IFusionCache`:
+
+<Steps>
+  <Step title="Install the package">
+    <CodeGroup>
+
+    ```bash dotnet CLI
+    dotnet add package ZiggyCreatures.FusionCache
+    ```
+
+    ```powershell Package Manager Console
+    PM> Install-Package ZiggyCreatures.FusionCache
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Register in DI">
+    ```csharp
+    public void ConfigureServices(IServiceCollection services)
+    {
+        services.AddMemoryCache();
+        services.AddFusionCache();
+    }
+    ```
+  </Step>
+  <Step title="Update the controller">
+    Change the constructor parameter from `IMemoryCache` to `IFusionCache` and update the call:
+
+    ```csharp
+    public class MyController : Controller
+    {
+        private IFusionCache _cache;
+
+        public MyController(IFusionCache cache)
+        {
+            _cache = cache;
+        }
+
+        [HttpGet("product/{id}")]
+        public ActionResult<Product> GetProduct(int id)
+        {
+            var product = _cache.GetOrSet<Product>(
+                $"product:{id}",
+                _ => GetProductFromDb(id),
+                options => options.SetDuration(TimeSpan.FromMinutes(1))
+            );
+
+            if (product is null)
+                return NotFound();
+
+            return product;
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+If you want 1 minute to be the default duration for every call, set it once at registration and omit it from individual calls:
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1)
+    });
+```
+
+```csharp
+var product = _cache.GetOrSet<Product>(
+    $"product:{id}",
+    _ => GetProductFromDb(id)
+);
+```
+
+**Result**: Only **1 factory** runs concurrently per product ID instead of 100.
+
+Total queries: `1,000 × 1 × 3 = 3,000 per 10 seconds` for the normal minutes, plus `1,000 × 3 = 3,000 per 10 seconds` for the 3 minutes when the database is down.
+
+**Total database queries in 10 minutes: 120,000** (down from 12,000,000).
+
+<Warning>
+  The database-down problem is not yet solved. When the factory throws, FusionCache propagates the exception. Your service is still unavailable during outages.
+</Warning>
+
+---
+
+## Step 3: Enable fail-safe
+
+Fail-safe tells FusionCache to reuse an expired cache entry as a temporary fallback when the factory throws an exception. You configure three values:
+
+- `IsFailSafeEnabled`: turn the feature on
+- `FailSafeMaxDuration`: how long an entry can be used as a fallback after its logical expiration
+- `FailSafeThrottleDuration`: how long a fail-safe fallback value is treated as temporarily non-expired, to avoid hammering the database on every request during an outage
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1),
+
+        // FAIL-SAFE OPTIONS
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30)
+    });
+```
+
+Or per-call using the fluent API:
+
+```csharp
+var product = _cache.GetOrSet<Product>(
+    $"product:{id}",
+    _ => GetProductFromDb(id),
+    options => options.SetFailSafe(true, TimeSpan.FromHours(2), TimeSpan.FromSeconds(30))
+);
+```
+
+**Result**: Database downtime no longer takes the service down. During the 3 minutes the database is unavailable, FusionCache serves the expired cached values and only retries the factory every 30 seconds per product.
+
+**Total database queries in 10 minutes: 39,000** (down from 120,000), and **zero service downtime**.
+
+<Tip>
+  The `FailSafeThrottleDuration` is critical for controlling how aggressively FusionCache retries the database during an outage. A value of 30 seconds means at most 2 retry attempts per product per node per minute while the database is down.
+</Tip>
+
+---
+
+## Step 4: Add eager refresh
+
+The service is now resilient to outages, but there are still occasional latency spikes when the database is slow and a cached value has just expired. The fix is to start refreshing values **before they expire**, in the background.
+
+Set `EagerRefreshThreshold` to a fraction of `Duration` (0.0 to 1.0). The first request after that fraction of the entry's lifetime triggers a non-blocking background factory run, while the still-valid cached value is returned immediately:
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1),
+
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+        // EAGER REFRESH
+        EagerRefreshThreshold = 0.9f
+    });
+```
+
+A threshold of `0.9` means: after 90% of the cache duration has passed (54 seconds into the 1-minute window), the next request returns the cached value immediately and starts refreshing in the background.
+
+**Result**: Most latency spikes are eliminated because the cache is kept fresh proactively. Database query count increases marginally, but the user-facing response time improves significantly.
+
+**Total database queries in 10 minutes: ~39,500** (slightly more, but far fewer spikes).
+
+---
+
+## Step 5: Set factory timeouts
+
+Eager refresh covers most spikes, but some can still occur — for example, when no requests arrive during the eager refresh window, or when a background factory runs slow and the entry expires before it completes.
+
+Factory timeouts handle exactly this. When a factory is running and there is a stale fallback value available, FusionCache can return the fallback after the **soft timeout** elapses, letting the factory complete in the background. If no fallback exists, the **hard timeout** sets an absolute upper bound — after which a `SyntheticTimeoutException` is thrown.
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1),
+
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+        EagerRefreshThreshold = 0.9f,
+
+        // FACTORY TIMEOUTS
+        FactorySoftTimeout = TimeSpan.FromMilliseconds(100),
+        FactoryHardTimeout = TimeSpan.FromMilliseconds(1500)
+    });
+```
+
+From this point on, if a fallback value is available, no request will wait longer than 100 ms for a factory to complete.
+
+<Note>
+  You can set `FactorySoftTimeout` to `TimeSpan.Zero` to never wait for the factory at all when a stale value is available. The factory still runs in the background and updates the cache when it completes.
+</Note>
+
+<Warning>
+  When `FactoryHardTimeout` fires and there is no fallback value, a `SyntheticTimeoutException` is thrown. Make sure your application handles this exception appropriately.
+</Warning>
+
+**Result**: All latency spikes are eliminated. Every request completes within 100 ms when a fallback value exists.
+
+**Total database queries in 10 minutes: 39,500** (same count, but no spikes).
+
+---
+
+## Step 6: Add a distributed cache (L2)
+
+At this point, all three nodes independently go to the database for the same data — there is no sharing between them. Adding a distributed cache as L2 lets nodes share cached values.
+
+FusionCache works with any `IDistributedCache` implementation. Because distributed caches operate on `byte[]`, a serializer is required.
+
+<Steps>
+  <Step title="Install the packages">
+    <CodeGroup>
+
+    ```bash dotnet CLI
+    dotnet add package Microsoft.Extensions.Caching.StackExchangeRedis
+    dotnet add package ZiggyCreatures.FusionCache.Serialization.SystemTextJson
+    ```
+
+    ```powershell Package Manager Console
+    PM> Install-Package Microsoft.Extensions.Caching.StackExchangeRedis
+    PM> Install-Package ZiggyCreatures.FusionCache.Serialization.SystemTextJson
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Register at startup">
+    ```csharp
+    services.AddFusionCache()
+        .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+            Duration = TimeSpan.FromMinutes(1),
+
+            IsFailSafeEnabled = true,
+            FailSafeMaxDuration = TimeSpan.FromHours(2),
+            FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+            EagerRefreshThreshold = 0.9f,
+
+            FactorySoftTimeout = TimeSpan.FromMilliseconds(100),
+            FactoryHardTimeout = TimeSpan.FromMilliseconds(1500)
+        })
+        // ADD SERIALIZATION BASED ON System.Text.Json
+        .WithSerializer(
+            new FusionCacheSystemTextJsonSerializer()
+        )
+        // ADD REDIS AS L2
+        .WithDistributedCache(
+            new RedisCache(new RedisCacheOptions() { Configuration = "CONNECTION STRING" })
+        );
+    ```
+  </Step>
+</Steps>
+
+**Result**: When one node fetches a value from the database and stores it in Redis, the other two nodes find it there on their next cache miss — avoiding a redundant database call. Assuming this happens roughly 30% of the time:
+
+**Total database queries in 10 minutes: ~27,000** (down from 39,500).
+
+<Note>
+  If the distributed cache goes down, FusionCache does not take your service down. L2 is always treated as a secondary, optional layer. Any errors are handled gracefully, optionally logged, and operations fall back to L1.
+</Note>
+
+---
+
+## Step 7: Tune distributed cache options
+
+Because the distributed cache is a secondary system, you want it to impact your service as little as possible if it has problems. Three additional options help here:
+
+- `DistributedCacheSoftTimeout` / `DistributedCacheHardTimeout`: like factory timeouts, but for distributed cache read/write operations
+- `AllowBackgroundDistributedCacheOperations`: don't wait for distributed cache writes to complete before returning to the caller
+- `DistributedCacheCircuitBreakerDuration`: temporarily disable the distributed cache after hard errors, giving it time to recover
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(options => {
+        // DISTRIBUTED CACHE CIRCUIT-BREAKER
+        options.DistributedCacheCircuitBreakerDuration = TimeSpan.FromSeconds(2);
+    })
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1),
+
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+        EagerRefreshThreshold = 0.9f,
+
+        FactorySoftTimeout = TimeSpan.FromMilliseconds(100),
+        FactoryHardTimeout = TimeSpan.FromMilliseconds(1500),
+
+        // DISTRIBUTED CACHE OPTIONS
+        DistributedCacheSoftTimeout = TimeSpan.FromSeconds(1),
+        DistributedCacheHardTimeout = TimeSpan.FromSeconds(2),
+        AllowBackgroundDistributedCacheOperations = true
+    })
+    .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+    .WithDistributedCache(
+        new RedisCache(new RedisCacheOptions() { Configuration = "CONNECTION STRING" })
+    );
+```
+
+**Result**: Latency spikes caused by a slow or temporarily unavailable distributed cache are eliminated.
+
+**Total database queries in 10 minutes: ~27,000** (same count, no new spikes).
+
+---
+
+## Step 8: Add jitter
+
+To reduce the chance of cache entries on all three nodes expiring simultaneously — which would cause a coordinated spike of database requests — add a small random variation to each entry's expiration.
+
+Setting `JitterMaxDuration` adds a random extra duration between `0` and the specified maximum to each entry saved in the memory cache:
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(options => {
+        options.DistributedCacheCircuitBreakerDuration = TimeSpan.FromSeconds(2);
+    })
+    .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+        Duration = TimeSpan.FromMinutes(1),
+
+        IsFailSafeEnabled = true,
+        FailSafeMaxDuration = TimeSpan.FromHours(2),
+        FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+        EagerRefreshThreshold = 0.9f,
+
+        FactorySoftTimeout = TimeSpan.FromMilliseconds(100),
+        FactoryHardTimeout = TimeSpan.FromMilliseconds(1500),
+
+        DistributedCacheSoftTimeout = TimeSpan.FromSeconds(1),
+        DistributedCacheHardTimeout = TimeSpan.FromSeconds(2),
+        AllowBackgroundDistributedCacheOperations = true,
+
+        // JITTERING
+        JitterMaxDuration = TimeSpan.FromSeconds(2)
+    })
+    .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+    .WithDistributedCache(
+        new RedisCache(new RedisCacheOptions() { Configuration = "CONNECTION STRING" })
+    );
+```
+
+**Result**: Cache entries on different nodes expire at slightly different times, increasing the likelihood that one node's fresh value is already in Redis when another node's entry expires.
+
+**Total database queries in 10 minutes: ~19,000** (down from ~27,000).
+
+---
+
+## Step 9: Add a backplane
+
+Even with a distributed cache, each node maintains its own copy of data in L1 (memory). When a value changes, the other nodes won't see the update until their own L1 entry expires. During that window, the cache is incoherent.
+
+A **backplane** solves this by sending instant eviction notifications to all other nodes whenever a value changes via `Set`, `GetOrSet`, or `Remove`. Each node then evicts its local L1 copy immediately.
+
+<Steps>
+  <Step title="Install the backplane package">
+    <CodeGroup>
+
+    ```bash dotnet CLI
+    dotnet add package ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis
+    ```
+
+    ```powershell Package Manager Console
+    PM> Install-Package ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Register at startup">
+    ```csharp
+    services.AddFusionCache()
+        .WithOptions(options => {
+            options.DistributedCacheCircuitBreakerDuration = TimeSpan.FromSeconds(2);
+        })
+        .WithDefaultEntryOptions(new FusionCacheEntryOptions {
+            Duration = TimeSpan.FromMinutes(1),
+
+            IsFailSafeEnabled = true,
+            FailSafeMaxDuration = TimeSpan.FromHours(2),
+            FailSafeThrottleDuration = TimeSpan.FromSeconds(30),
+
+            EagerRefreshThreshold = 0.9f,
+
+            FactorySoftTimeout = TimeSpan.FromMilliseconds(100),
+            FactoryHardTimeout = TimeSpan.FromMilliseconds(1500),
+
+            DistributedCacheSoftTimeout = TimeSpan.FromSeconds(1),
+            DistributedCacheHardTimeout = TimeSpan.FromSeconds(2),
+            AllowBackgroundDistributedCacheOperations = true,
+
+            JitterMaxDuration = TimeSpan.FromSeconds(2)
+        })
+        .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+        .WithDistributedCache(
+            new RedisCache(new RedisCacheOptions() { Configuration = "CONNECTION STRING" })
+        )
+        // ADD THE REDIS BACKPLANE
+        .WithBackplane(
+            new RedisBackplane(new RedisBackplaneOptions() { Configuration = "CONNECTION STRING" })
+        );
+    ```
+  </Step>
+</Steps>
+
+**Result**: All nodes are now always in sync. When any node updates a cached value, all other nodes are immediately notified. This also reduces redundant database calls because nodes more often find fresh data already in Redis.
+
+**Total database queries in 10 minutes: ~11,000** (down from ~19,000), and the cache is now fully coherent across all nodes.
+
+---
+
+## Step 10: Configure logging
+
+FusionCache uses the standard `ILogger<T>` interface, compatible with Serilog, NLog, Application Insights, and any other `ILogger`-compatible implementation.
+
+In a healthy production environment, logs are sparse. But if the infrastructure is under stress and factories or distributed cache operations are timing out frequently, log volume can grow quickly.
+
+You can tune the log level per event type to reduce noise while keeping the information you care about:
+
+```csharp
+services.AddFusionCache()
+    .WithOptions(options => {
+        options.DistributedCacheCircuitBreakerDuration = TimeSpan.FromSeconds(2);
+
+        // CUSTOM LOG LEVELS
+        options.FailSafeActivationLogLevel = LogLevel.Debug;
+        options.SerializationErrorsLogLevel = LogLevel.Warning;
+        options.DistributedCacheSyntheticTimeoutsLogLevel = LogLevel.Debug;
+        options.DistributedCacheErrorsLogLevel = LogLevel.Error;
+        options.FactorySyntheticTimeoutsLogLevel = LogLevel.Debug;
+        options.FactoryErrorsLogLevel = LogLevel.Error;
+    })
+    // ... rest of configuration
+    ;
+```
+
+<Tip>
+  Setting `FactorySyntheticTimeoutsLogLevel` and `DistributedCacheSyntheticTimeoutsLogLevel` to `Debug` is useful when your infrastructure is intentionally under load and timeouts are expected — it prevents them from flooding your warning or error streams.
+</Tip>
+
+---
+
+## Step 11: Add OpenTelemetry
+
+Beyond logging, FusionCache has native support for [OpenTelemetry](https://opentelemetry.io/), giving you full observability with traces and metrics compatible with Jaeger, Prometheus, Honeycomb, and more.
+
+Install the instrumentation package:
+
+<CodeGroup>
+
+```bash dotnet CLI
+dotnet add package ZiggyCreatures.FusionCache.OpenTelemetry
+```
+
+```powershell Package Manager Console
+PM> Install-Package ZiggyCreatures.FusionCache.OpenTelemetry
+```
+
+</CodeGroup>
+
+Then wire it into your OpenTelemetry setup:
+
+```csharp
+services.AddOpenTelemetry()
+    // SETUP TRACES
+    .WithTracing(tracing => tracing
+        .AddFusionCacheInstrumentation()
+        .AddConsoleExporter() // OR ANY OTHER EXPORTER
+    )
+    // SETUP METRICS
+    .WithMetrics(metrics => metrics
+        .AddFusionCacheInstrumentation()
+        .AddConsoleExporter() // OR ANY OTHER EXPORTER
+    );
+```
+
+This gives you cache hit/miss ratios, factory durations, fail-safe activations, distributed cache operation timings, and more — all visible in your existing observability tooling.
+
+---
+
+## Summary
+
+Starting from 18 million database queries in 10 minutes with a bare database call, here is what each step achieved:
+
+| Step | Change | Total DB queries (10 min) |
+| :--- | :--- | ---: |
+| 0 | No cache | 18,000,000 |
+| 1 | `IMemoryCache` (1 min) | 12,000,000 |
+| 2 | FusionCache (cache stampede prevention) | 120,000 |
+| 3 | Fail-safe enabled | 39,000 |
+| 4 | Eager refresh | ~39,500 |
+| 5 | Factory timeouts | ~39,500 |
+| 6 | Redis L2 distributed cache | ~27,000 |
+| 7 | Distributed cache timeouts + circuit breaker | ~27,000 |
+| 8 | Jitter | ~19,000 |
+| 9 | Redis backplane | ~11,000 |
+
+And the service is now fully resilient — no downtime during database outages, no cache stampedes, no latency spikes, and all nodes synchronized in real time.
+
+<CardGroup cols={2}>
+  <Card title="Fail-safe" icon="shield" href="/fail-safe">
+    Deep dive into how fail-safe works and how to configure it.
+  </Card>
+  <Card title="Timeouts" icon="clock" href="/timeouts">
+    Learn about soft and hard timeouts for both factories and distributed cache operations.
+  </Card>
+  <Card title="Backplane" icon="tower-broadcast" href="/backplane">
+    Understand how the backplane keeps multiple nodes in sync.
+  </Card>
+  <Card title="Cache levels" icon="layer-group" href="/cache-levels">
+    Explore how L1 and L2 work together under the hood.
+  </Card>
+</CardGroup>

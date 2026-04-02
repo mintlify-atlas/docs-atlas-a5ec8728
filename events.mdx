@@ -1,0 +1,114 @@
+---
+title: "Events"
+description: "Subscribe to FusionCache events to react to cache hits, misses, fail-safe activations, evictions, and more — at both high and low levels."
+---
+
+FusionCache exposes a comprehensive event system so you can be notified when things happen inside the cache. Events are modeled as native .NET `event`s, so subscribing and unsubscribing works exactly as you would expect.
+
+Events are accessible through the `cache.Events` object and are organized into hubs by level:
+
+- **`cache.Events`** — high-level events for the FusionCache instance as a whole
+- **`cache.Events.Memory`** — low-level events from the memory cache layer
+- **`cache.Events.Distributed`** — low-level events from the distributed cache layer (if configured)
+- **`cache.Events.Backplane`** — low-level events from the backplane (if configured)
+
+## Subscribing to events
+
+Use `+=` to subscribe and `-=` to unsubscribe, exactly as with standard .NET events.
+
+**Inline with a lambda:**
+
+```csharp
+// SUBSCRIBE TO CACHE MISS EVENTS
+cache.Events.Miss += (s, e) => {
+    // REACT TO THE EVENT HERE, WITH THE RELATED CACHE KEY AVAILABLE VIA e.Key
+};
+```
+
+**With a named handler** (required if you need to unsubscribe later):
+
+```csharp
+// DECLARE THE EVENT HANDLER AS A VARIABLE YOU CAN REFERE TO
+EventHandler<FusionCacheEntryEventArgs> onMiss = (s, e) => {
+    // REACT TO THE EVENT HERE, WITH THE RELATED CACHE KEY AVAILABLE VIA e.Key
+};
+
+// SUBSCRIBE TO CACHE MISS EVENTS
+cache.Events.Miss += onMiss;
+
+// [...]
+// LATER ON, WHEN EVERYTHING IS DONE
+// [...]
+
+// UNSUBSCRIBE FROM CACHE MISS EVENTS
+cache.Events.Miss -= onMiss;
+```
+
+<Note>
+  Unsubscribe from events when you no longer need them to avoid memory leaks. Always keep a reference to named handlers so you can pass the same delegate to `-=`.
+</Note>
+
+## Available events
+
+The events below are accessible on `cache.Events`. Some carry extra data in their event args beyond the cache key.
+
+| Event | Description |
+|---|---|
+| `Hit` | A value was found in the cache. Includes an `IsStale` flag indicating whether the data was fresh or returned via fail-safe. |
+| `Miss` | A value was not found in the cache. |
+| `Set` | A value was written to the cache. |
+| `Remove` | An entry was explicitly removed. |
+| `Expire` | An entry was explicitly expired via `Expire()`. |
+| `RemoveByTag` | One or more entries were removed via `RemoveByTag()`. Carries the tag in `FusionCacheTagEventArgs`. |
+| `Clear` | The entire cache was cleared via `Clear()`. |
+| `FailSafeActivate` | The fail-safe mechanism activated and returned a stale value. |
+| `FactorySyntheticTimeout` | A factory hit a soft or hard timeout. |
+| `FactoryError` | A factory threw an exception (non-background execution). |
+| `FactorySuccess` | A factory completed successfully (non-background execution). |
+| `BackgroundFactoryError` | A background factory (after a timeout) threw an exception. |
+| `BackgroundFactorySuccess` | A background factory completed successfully and updated the cache. |
+| `EagerRefresh` | A background eager refresh was triggered for an entry nearing expiration. |
+
+The memory and distributed levels expose their own variants of `Hit`, `Miss`, `Set`, and `Remove`, plus additional ones like `Eviction` (memory level only, which includes the eviction reason).
+
+You can discover the full list of available events with code completion in your editor by typing `cache.Events.`, `cache.Events.Memory.`, `cache.Events.Distributed.`, or `cache.Events.Backplane.`.
+
+## High-level vs low-level events
+
+Subscribing to high-level events via `cache.Events` gives you one event per logical cache operation. Low-level events from `cache.Events.Memory` or `cache.Events.Distributed` reflect the internal mechanics, which may surprise you.
+
+For example, a single `GetOrSet` call produces one of these high-level outcomes:
+
+- **1 Hit** — value found immediately
+- **1 Miss + 1 Set** — value not found, factory called, result stored
+
+At the memory level, the same call may produce:
+
+- **1 Hit** — found immediately
+- **1 Miss + 1 Hit** — missed, lock acquired, another thread had set the value in the meantime
+- **2 Misses + 1 Set** — missed twice (before and after the lock), factory called and result stored
+
+Low-level events are useful for deep diagnostics but reflect implementation details that may change between FusionCache versions. Prefer high-level events for application logic.
+
+## Safe execution
+
+FusionCache runs event handlers safely:
+
+- Each handler is executed independently, so a failure in one does not affect others.
+- Unhandled exceptions inside handlers are caught and logged (if a logger is registered).
+- By default, handlers run on a background thread so they do not block the cache operation.
+
+<Warning>
+  You can enable synchronous event handler execution by setting `FusionCacheOptions.EnableSyncEventHandlersExecution = true`. A slow or blocking handler will then directly delay cache operations and, in turn, your application. Avoid this unless you have a very specific reason.
+</Warning>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Logging" icon="scroll" href="/logging">
+    Combine events with log level overrides for conditional, targeted logging.
+  </Card>
+  <Card title="Plugins" icon="puzzle-piece" href="/plugins">
+    Package event subscriptions into a reusable, composable plugin.
+  </Card>
+</CardGroup>

@@ -1,0 +1,137 @@
+---
+title: "Comparison"
+description: "How FusionCache compares to other .NET caching libraries, and when to choose one over another."
+---
+
+There are several solid caching libraries in the .NET ecosystem. Each reflects different design priorities — some focus on simplicity, others on flexibility or raw performance. This page compares FusionCache against the alternatives to help you make an informed choice.
+
+<Note>
+  This comparison reflects the state of each library at time of writing. Library authors: if anything here is inaccurate or outdated, please [open an issue](https://github.com/ZiggyCreatures/FusionCache/issues/new/choose) and it will be corrected.
+</Note>
+
+## Libraries compared
+
+- **[FusionCache](https://github.com/ZiggyCreatures/FusionCache)** — hybrid cache with advanced resiliency
+- **[HybridCache](https://github.com/dotnet/aspnetcore/issues/53255)** — Microsoft's built-in hybrid cache abstraction (.NET 9+)
+- **[CacheManager](https://github.com/MichaCo/CacheManager)** — multi-layer cache manager
+- **[CacheTower](https://github.com/TurnerSoftware/CacheTower)** — async-first cache framework
+- **[EasyCaching](https://github.com/dotnetcore/EasyCaching)** — multi-provider caching
+- **[LazyCache](https://github.com/alastairtree/LazyCache)** — simple in-memory wrapper over `IMemoryCache`
+
+<Note>
+  LazyCache is memory-only and not really a hybrid or multi-level cache, so a direct feature comparison isn't entirely fair. It's included here because it's one of the most widely used caching libraries in .NET, and many teams encounter it when evaluating options.
+</Note>
+
+---
+
+## Feature comparison
+
+| Feature | FusionCache | HybridCache | CacheManager | CacheTower | EasyCaching | LazyCache |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Cache stampede protection** | ✔ | ✔ (†) | ✗ | ✔ | ✔ | ✔ |
+| **Sync API** | ✔ | ✗ | ✔ | ✗ | ✔ | ✔ |
+| **Async API** | ✔ | ✔ | ✗ | ✔ | ✔ | ⚠ |
+| **Fail-safe** | ✔ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **Timeouts** | ✔ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **Sliding expiration** | ✗ (‡) | ✗ | ✔ | ✗ | ✗ | ✔ |
+| **Adaptive caching** | ✔ | ✗ | ✗ | ✗ | ✗ | ✔ |
+| **Tagging** | ✔ | ✔ | ✗ (§) | ✗ | ✗ | ✗ |
+| **Clear** | ✔ | ✔ | ✔ | ✔ | ✗ | ✗ |
+| **Microsoft HybridCache** | ✔ | ✔ | ✗ | ✗ | ✗ | ✗ |
+| **Cancellation** | ✔ | ✔ | ✗ | ✗ | ✗ | ✗ |
+| **Multi-provider** | ✔ | ✔ | ✔ | ✔ | ✔ | ✗ |
+| **Multi-level (L1+L2)** | ✔ | ✔ | ✔ | ✔ | ⚠ (‖) | ✗ |
+| **Backplane** | ✔ | ✗ | ✔ | ✔ | ✔ | ✗ |
+| **Named caches** | ✔ | ✗ | ✗ | ✔ | ✔ | ✗ |
+| **Auto-recovery** | ✔ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **Events** | ✔ | ✗ | ✔ | ✗ | ✗ | ✗ |
+| **OpenTelemetry** | ✔ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **Logging** | ✔ | ✔ | ✔ | ✗ | ✔ | ✗ |
+| **Portable (.NET Standard)** | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| **Test suite** | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| **XML comments (IntelliSense)** | ✔ | ✗ | ✔ | ✔ | ✔ | ✗ |
+| **Documentation** | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| **License** | MIT | Same as .NET | Apache 2.0 | MIT | MIT | MIT |
+
+**Notes:**
+
+- **(†) HybridCache stampede protection** is non-deterministic on cache misses, which can cause problems in some scenarios.
+- **(‡) FusionCache sliding expiration** is not natively supported, but a similar result [can be achieved](https://github.com/ZiggyCreatures/FusionCache/discussions/63#discussioncomment-3047513).
+- **(§) CacheManager** does not support tagging (fine-grained invalidation by tag), but does support cache regions, which sits between no grouping at all and full tagging.
+- **(‖) EasyCaching** can be configured with 1 or 2 levels, but you cannot transparently switch between them at runtime. Some methods internally operate L1→L2, others L2→L1, which can produce unexpected behavior.
+
+---
+
+## Feature explanations
+
+<AccordionGroup>
+  <Accordion title="Cache stampede protection">
+    When a cache entry expires and many requests arrive simultaneously, all of them would hit the underlying data source at once without protection. Cache stampede protection guarantees that only one factory executes per key concurrently — others wait and receive the same result. This dramatically reduces load on your database or API.
+  </Accordion>
+
+  <Accordion title="Fail-safe">
+    If a factory fails or times out, fail-safe allows FusionCache to temporarily return the last known (now expired) value instead of throwing an exception or returning nothing. This turns transient infrastructure problems into a graceful degradation rather than a user-visible error.
+  </Accordion>
+
+  <Accordion title="Soft and hard timeouts">
+    FusionCache lets you set two timeout thresholds on factories:
+
+    - **Soft timeout**: if a factory is still running after this duration and a stale value is available (via fail-safe), FusionCache returns the stale value immediately and lets the factory complete in the background.
+    - **Hard timeout**: if a factory exceeds this duration regardless of whether a stale value exists, FusionCache abandons it and throws an exception.
+
+    Neither CacheManager, CacheTower, EasyCaching, nor LazyCache support either kind of timeout.
+  </Accordion>
+
+  <Accordion title="Adaptive caching">
+    In some cases the right cache duration depends on the value being cached — for example, a short-lived token should be cached for less time than a stable configuration value. Adaptive caching lets the factory itself influence the entry options before the value is stored.
+  </Accordion>
+
+  <Accordion title="Auto-recovery">
+    When the distributed cache or backplane becomes temporarily unavailable, FusionCache queues the missed operations and replays them automatically when connectivity is restored. No manual intervention or retry logic required.
+  </Accordion>
+
+  <Accordion title="Backplane">
+    In a multi-node deployment, each node maintains its own in-memory (L1) cache. Without a backplane, a cache update on one node is invisible to others until their local entries expire. A backplane broadcasts invalidation messages so every node removes its stale local copy immediately.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Redis-specific considerations
+
+If you're using Redis as a distributed cache (L2) or backplane with FusionCache, there are a few Redis behaviors worth understanding.
+
+<Accordion title="Multiple databases and pub/sub scoping">
+  Redis supports multiple logical databases within a single instance, which lets you isolate data for different caches (for example, one for your CMS and one for your consumer site). Cache entries in different databases are fully isolated.
+
+  However, **pub/sub messages are not scoped to a database** — they are received by all connected clients on the same channel, regardless of which database they are using. FusionCache handles this automatically: the backplane channel name uses the `CacheName` as a prefix by default, so different named caches do not interfere with one another.
+
+  <Note>
+    If you deploy the same application twice to different environments (e.g., dev and test) sharing the same Redis instance, both deployments will use the same cache name and therefore the same channel. To avoid cross-environment interference, set a different `BackplaneChannelPrefix` in `FusionCacheOptions` for each environment.
+  </Note>
+</Accordion>
+
+<Accordion title="Notification sender behavior">
+  In Redis pub/sub, every connected client receives published messages — including the client that sent the message. Without special handling, a cache update would cause the originating node to immediately evict its own freshly-set entry.
+
+  FusionCache handles this automatically using a globally unique instance identifier (`IFusionCache.InstanceId`). Each node silently ignores its own notifications, so the entry is only evicted on other nodes.
+</Accordion>
+
+---
+
+## When to choose FusionCache
+
+FusionCache is a good fit when:
+
+- You need a **hybrid L1+L2 cache** and want the two levels managed transparently by a single API.
+- You want **resiliency built in** — fail-safe, stampede protection, and timeouts — without writing your own retry and fallback logic.
+- You are running **multiple nodes** and need a backplane to keep local caches in sync.
+- You want **full observability** via OpenTelemetry without additional instrumentation work.
+- You want to adopt the **Microsoft `HybridCache` abstraction** but keep FusionCache's extra capabilities underneath.
+- You need both **sync and async** programming models supported equally well.
+
+Consider the alternatives when:
+
+- You need **sliding expiration** as a first-class feature (CacheManager or LazyCache).
+- You only need a **simple in-memory cache** with minimal setup and LazyCache's API is sufficient.
+- Your team is already standardized on another library and the migration cost outweighs the benefits.

@@ -1,0 +1,117 @@
+---
+title: "Cache Stampede Protection"
+description: "FusionCache automatically prevents multiple concurrent factory calls for the same key, locally and across distributed nodes."
+---
+
+A **cache stampede** (also called a thundering herd) happens when many requests arrive for the same cache key at the same time and there is nothing in the cache. Every request independently calls the factory, causing a flood of simultaneous database queries for identical data — wasting resources and potentially bringing down the database.
+
+FusionCache prevents this automatically, with no configuration required.
+
+## How it works: request coalescing
+
+When multiple concurrent calls arrive for the same key and the value is not cached, FusionCache uses a **memory locker** to ensure only one factory executes. All other callers wait, then receive the result that the single factory returned.
+
+```csharp
+// 100 concurrent callers for the same key → only ONE factory call to the database
+var product = await cache.GetOrSetAsync<Product>(
+    $"product:{id}",
+    async _ => await GetProductFromDbAsync(id),
+    TimeSpan.FromMinutes(5)
+);
+```
+
+This works automatically for:
+- Normal cache misses (cache miss → factory → cache)
+- [Eager refresh](/eager-refresh) (cache hit near expiry → return + background factory)
+- [Soft timeouts](/timeouts) (factory times out → return stale + background completion)
+
+## Memory locker (local, single-node)
+
+The default `StandardMemoryLocker` handles request coalescing within a single process. No setup required — it's always active.
+
+You can swap in an alternative implementation if needed:
+
+```csharp
+services.AddFusionCache()
+    .WithMemoryLocker(new MyCustomMemoryLocker());
+```
+
+The `ZiggyCreatures.FusionCache.Locking.AsyncKeyed` package provides an alternative based on the `AsyncKeyedLock` library:
+
+```bash
+dotnet add package ZiggyCreatures.FusionCache.Locking.AsyncKeyed
+```
+
+## Distributed locker (multi-node)
+
+The memory locker only works within a single process. In a horizontally scaled deployment with multiple nodes, each node independently protects against local stampedes — but different nodes may still concurrently call the factory for the same key.
+
+A **distributed locker** extends stampede protection across all nodes:
+
+```csharp
+dotnet add package ZiggyCreatures.FusionCache.Locking.Distributed.Redis
+```
+
+```csharp
+services.AddFusionCache()
+    .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+    .WithDistributedCache(new RedisCache(new RedisCacheOptions
+    {
+        Configuration = "localhost:6379",
+    }))
+    .WithDistributedLocker(new RedisDistributedLocker(new RedisDistributedLockerOptions
+    {
+        Configuration = "localhost:6379",
+    }));
+```
+
+<Tip>
+If you share a `ConnectionMultiplexer` across the distributed cache, backplane, and distributed locker, pass it via `ConnectionMultiplexerFactory` for better resource efficiency.
+</Tip>
+
+### Do you need a distributed locker?
+
+The memory locker alone reduces concurrent database queries from N (one per request) to at most K (one per node). Adding a distributed locker reduces it further to 1.
+
+Going from 100,000 concurrent queries to 10 (one per node) is enormous. Going from 10 to 1 is useful, but has a cost: distributed locking adds network overhead.
+
+<Info>
+The distributed locker targets **efficiency** (fewer database queries), not **correctness** (mutual exclusion). Do not use it as a general-purpose distributed lock.
+</Info>
+
+## Skipping the distributed locker per call
+
+Use `SkipDistributedLocker` to opt out for specific calls where the overhead isn't worth it:
+
+```csharp
+var product = await cache.GetOrSetAsync<Product>(
+    "product:42",
+    async _ => await GetProductFromDbAsync(42),
+    options => options.SetSkipDistributedLocker(true)
+);
+```
+
+## Lock timeout options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `LockTimeout` | `TimeSpan` | `Infinite` | Maximum time to wait for the lock before calling the factory anyway. |
+| `MemoryLockTimeout` | `TimeSpan?` | `null` | Override for the memory locker only. Falls back to `LockTimeout`. |
+| `DistributedLockTimeout` | `TimeSpan?` | `null` | Override for the distributed locker only. Falls back to `LockTimeout`. |
+
+## Available packages
+
+| Package | Description |
+|---------|-------------|
+| `ZiggyCreatures.FusionCache.Locking.AsyncKeyed` | Alternative memory locker using `AsyncKeyedLock` |
+| `ZiggyCreatures.FusionCache.Locking.Distributed.Redis` | Redis-based distributed locker |
+| `ZiggyCreatures.FusionCache.Locking.Distributed.Memory` | In-memory distributed locker (for testing) |
+
+<CardGroup cols={2}>
+  <Card title="Fail-Safe" icon="life-ring" href="/fail-safe">
+    Reuse stale entries when factories fail.
+  </Card>
+  <Card title="Timeouts" icon="clock" href="/timeouts">
+    Prevent slow factories from blocking your app.
+  </Card>
+</CardGroup>

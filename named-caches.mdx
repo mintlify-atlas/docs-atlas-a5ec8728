@@ -1,0 +1,253 @@
+---
+title: "Named caches"
+description: "Register and use multiple independent FusionCache instances, each with its own configuration, in a single application."
+---
+
+Just like named HTTP clients in .NET, FusionCache supports multiple named caches. Each cache can have its own entry options, serializer, distributed cache, and backplane — all within the same application.
+
+## Registering named caches
+
+Instead of registering a single default cache:
+
+```csharp
+services.AddFusionCache();
+```
+
+Pass a name to register a named cache:
+
+```csharp
+services.AddFusionCache("Products");
+```
+
+You can register as many as you need:
+
+```csharp
+services.AddFusionCache("Products");
+services.AddFusionCache("Customers");
+```
+
+## Resolving named caches
+
+Because multiple caches are registered, injecting `IFusionCache` directly is ambiguous. Instead, inject `IFusionCacheProvider` and call `GetCache(name)`:
+
+```csharp
+public class MyController : Controller
+{
+    private readonly IFusionCache _cache;
+
+    public MyController(IFusionCacheProvider cacheProvider)
+    {
+        _cache = cacheProvider.GetCache("Products");
+    }
+
+    [Route("product/{id:int}")]
+    public IActionResult Product(int id)
+    {
+        var product = _cache.GetOrSet<Product>(
+            $"product:{id}",
+            _ => GetProductFromDb(id),
+            TimeSpan.FromSeconds(30)
+        );
+
+        return View(product);
+    }
+}
+```
+
+The pattern mirrors the standard `IHttpClientFactory` approach:
+
+| HTTP clients | FusionCache |
+|---|---|
+| `IHttpClientFactory` | `IFusionCacheProvider` |
+| `CreateClient(name)` | `GetCache(name)` |
+| `HttpClient` | `IFusionCache` |
+
+To resolve two caches simultaneously:
+
+```csharp
+public class MyController : Controller
+{
+    private readonly IFusionCache _productsCache;
+    private readonly IFusionCache _customersCache;
+
+    public MyController(IFusionCacheProvider cacheProvider)
+    {
+        _productsCache = cacheProvider.GetCache("Products");
+        _customersCache = cacheProvider.GetCache("Customers");
+    }
+
+    // ...
+}
+```
+
+## Default cache
+
+Registering named caches does not break the default cache. You can mix both:
+
+```csharp
+services.AddFusionCache();
+services.AddFusionCache("Products");
+services.AddFusionCache("Customers");
+```
+
+The default cache is still injectable as `IFusionCache`, and can also be retrieved explicitly via `IFusionCacheProvider`:
+
+<CodeGroup>
+
+```csharp Mixed injection
+public class MyController : Controller
+{
+    private readonly IFusionCache _defaultCache;
+    private readonly IFusionCache _productsCache;
+
+    public MyController(IFusionCache defaultCache, IFusionCacheProvider cacheProvider)
+    {
+        _defaultCache = defaultCache;
+        _productsCache = cacheProvider.GetCache("Products");
+    }
+}
+```
+
+```csharp Provider only
+public class MyController : Controller
+{
+    private readonly IFusionCache _defaultCache;
+    private readonly IFusionCache _productsCache;
+
+    public MyController(IFusionCacheProvider cacheProvider)
+    {
+        _defaultCache = cacheProvider.GetDefaultCache();
+        _productsCache = cacheProvider.GetCache("Products");
+    }
+}
+```
+
+</CodeGroup>
+
+<Note>
+The default cache has a name equal to `FusionCacheOptions.DefaultCacheName`. Injecting `IFusionCache` directly will always resolve the default cache — never a named one.
+</Note>
+
+## Keyed services (.NET 8+)
+
+On .NET 8 and later you can use keyed services to inject named caches directly without `IFusionCacheProvider`. Call `AsKeyedServiceByCacheName()` during registration:
+
+```csharp
+services.AddFusionCache("Products")
+    .AsKeyedServiceByCacheName();
+```
+
+Then inject with `[FromKeyedServices]`:
+
+```csharp
+public class MyController : Controller
+{
+    private readonly IFusionCache _productsCache;
+
+    public MyController([FromKeyedServices("Products")] IFusionCache productsCache)
+    {
+        _productsCache = productsCache;
+    }
+}
+```
+
+## Different configurations per cache
+
+Each named cache is configured independently through the builder:
+
+```csharp
+// DEFAULT CACHE
+services.AddFusionCache()
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(10);
+    })
+;
+
+// PRODUCTS CACHE
+services.AddFusionCache("Products")
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(20);
+    })
+    .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+    .WithDistributedCache(new RedisCache(new RedisCacheOptions {
+        Configuration = "PRODUCTS_CACHE_CONNECTION"
+    }))
+;
+
+// CUSTOMERS CACHE
+services.AddFusionCache("Customers")
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(30);
+    })
+    .WithSerializer(new FusionCacheSystemTextJsonSerializer())
+    .WithDistributedCache(new RedisCache(new RedisCacheOptions {
+        Configuration = "CUSTOMERS_CACHE_CONNECTION"
+    }))
+;
+```
+
+## Sharing components
+
+When multiple caches share the same Redis instance or serializer, register those components once in the DI container and reference them with `WithRegistered*()`:
+
+```csharp
+// SHARED COMPONENTS
+services.AddFusionCacheSystemTextJsonSerializer();
+services.AddStackExchangeRedisCache(opt => opt.Configuration = "REDIS_CONNECTION");
+services.AddFusionCacheStackExchangeRedisBackplane(opt => opt.Configuration = "REDIS_CONNECTION");
+
+// DEFAULT CACHE
+services.AddFusionCache()
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(10);
+    })
+;
+
+// PRODUCTS CACHE
+services.AddFusionCache("Products")
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(20);
+    })
+    .WithCacheKeyPrefixByCacheName()
+    .WithRegisteredSerializer()
+    .WithRegisteredDistributedCache()
+    .WithRegisteredBackplane()
+;
+
+// CUSTOMERS CACHE
+services.AddFusionCache("Customers")
+    .WithDefaultEntryOptions(opt =>
+    {
+        opt.Duration = TimeSpan.FromSeconds(30);
+    })
+    .WithCacheKeyPrefixByCacheName()
+    .WithRegisteredSerializer()
+    .WithRegisteredDistributedCache()
+    .WithRegisteredBackplane()
+;
+```
+
+## Cache key prefix
+
+When two caches share the same distributed cache backend, entries with identical keys would normally collide. `WithCacheKeyPrefixByCacheName()` solves this automatically by prepending the cache name and a `:` separator to every key.
+
+For example, calling `_productsCache.Set("Foo123", myProduct)` stores the entry under the key `"Products:Foo123"` in both the memory and distributed cache layers.
+
+You can also set a custom prefix manually:
+
+```csharp
+services.AddFusionCache("Products")
+    .WithCacheKeyPrefix("prod:")
+;
+```
+
+The transformed key is used consistently throughout the entire flow: memory cache, distributed cache, events, and backplane notifications.
+
+<Tip>
+`WithCacheKeyPrefixByCacheName()` is the recommended approach when sharing a distributed cache between named caches. Without it, entries from different caches that happen to share a key will silently overwrite each other.
+</Tip>

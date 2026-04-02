@@ -1,0 +1,252 @@
+---
+title: "Logging"
+description: "FusionCache uses the standard ILogger<T> interface for structured logging, with configurable log levels per concern."
+---
+
+When something goes wrong in production, logs are your first line of investigation. FusionCache uses the standard `ILogger<T>` abstraction so it works with any .NET-compatible logging library — the native `Microsoft.Extensions.Logging` implementation, [Serilog](https://serilog.net/), [NLog](https://nlog-project.org/), and others.
+
+Because FusionCache follows the [standard .NET logging guidelines](https://docs.microsoft.com/en-us/dotnet/core/extensions/logging), you configure it the same way you configure any other component in your application.
+
+## How logging works in .NET
+
+Setting up logging involves four pieces:
+
+1. **Logger implementation** — the library that processes log events (e.g. the native .NET logger, Serilog, NLog)
+2. **Sinks** — destinations where log events are written (console, file, remote service)
+3. **Default minimum level** — a global filter; events below this level are discarded
+4. **Level overrides** — per-namespace overrides for finer-grained control
+
+FusionCache emits logs under the `ZiggyCreatures.Caching.Fusion` namespace, which you can target specifically.
+
+## Setup
+
+### With dependency injection
+
+```csharp
+services.AddLogging(b => b
+    // MIN LOG LEVEL (GLOBAL)
+    .SetMinimumLevel(LogLevel.Warning)
+    // SIMPLE CONSOLE SINK + SCOPES
+    .AddSimpleConsole(options => options.IncludeScopes = true)
+);
+
+// THE LOGGER WILL BE AUTOMATICALLY PROVIDED
+services.AddFusionCache();
+```
+
+### Without dependency injection
+
+```csharp
+// CREATE THE LOGGER FACTORY
+var factory = LoggerFactory.Create(b => b
+    // MIN LOG LEVEL (GLOBAL)
+    .SetMinimumLevel(LogLevel.Warning)
+    // SIMPLE CONSOLE SINK + SCOPES
+    .AddSimpleConsole(options => options.IncludeScopes = true)
+);
+
+// CREATE THE SPECIFIC LOGGER
+var logger = factory.CreateLogger<FusionCache>();
+
+// SPECIFY THE LOGGER WHEN CREATING THE CACHE
+var cache = new FusionCache(new FusionCacheOptions(), logger: logger);
+```
+
+Passing `null` (or omitting the `logger` parameter entirely) disables logging:
+
+```csharp
+// NO LOGGER SPECIFIED == NO LOGGING
+var cache = new FusionCache(new FusionCacheOptions());
+```
+
+## Configuring log levels via appsettings.json
+
+You can control the minimum log level for FusionCache in the standard `appsettings.json` configuration file. This works with the native .NET logger:
+
+```json
+{
+    "Logging": {
+        "LogLevel": {
+            "Default": "Warning",
+            "MyCompany": "Information",
+            "ZiggyCreatures.Caching.Fusion": "Debug"
+        }
+    }
+}
+```
+
+If you are using Serilog, which has its own configuration structure:
+
+```json
+{
+    "Serilog": {
+        "MinimumLevel": {
+            "Default": "Warning",
+            "Override": {
+                "MyCompany": "Information",
+                "ZiggyCreatures.Caching.Fusion": "Debug"
+            }
+        }
+    }
+}
+```
+
+In both cases, the pattern is the same: a global default level, plus optional per-namespace overrides.
+
+## Configuring log levels per concern
+
+Most errors map cleanly to a single log level: an unhandled exception is an `Error`, an informational message is `Information`. But some situations in FusionCache are more nuanced.
+
+Consider the distributed cache. If a write to the L2 cache fails, that's not a fatal error — FusionCache continues serving from the memory level. Logging it as `Error` would be misleading. But logging it as `Warning` might generate too much noise if your distributed cache is routinely unreliable.
+
+To address this, `FusionCacheOptions` lets you set the log level for specific concerns independently of the global minimum level.
+
+<AccordionGroup>
+  <Accordion title="SerializationErrorsLogLevel">
+    **Default: `Error`**
+
+    Log level for errors that occur while serializing or deserializing data, typically during distributed cache operations.
+  </Accordion>
+  <Accordion title="DistributedCacheSyntheticTimeoutsLogLevel">
+    **Default: `Warning`**
+
+    Log level for when soft or hard timeouts are hit while communicating with the distributed cache.
+  </Accordion>
+  <Accordion title="DistributedCacheErrorsLogLevel">
+    **Default: `Warning`**
+
+    Log level for any other errors that occur while communicating with the distributed cache.
+  </Accordion>
+  <Accordion title="FactorySyntheticTimeoutsLogLevel">
+    **Default: `Warning`**
+
+    Log level for when soft or hard timeouts are hit while executing a factory function.
+  </Accordion>
+  <Accordion title="FactoryErrorsLogLevel">
+    **Default: `Warning`**
+
+    Log level for any other errors that occur while executing a factory function.
+  </Accordion>
+  <Accordion title="FailSafeActivationLogLevel">
+    **Default: `Warning`**
+
+    Log level for when the fail-safe mechanism activates and returns a stale value.
+  </Accordion>
+  <Accordion title="BackplaneErrorsLogLevel">
+    **Default: `Warning`**
+
+    Log level for errors that occur while communicating via the backplane.
+  </Accordion>
+  <Accordion title="PluginsInfoLogLevel / PluginsErrorsLogLevel">
+    **Default: `Information` / `Error`**
+
+    Log levels for plugin lifecycle messages (start, stop) and errors thrown by plugins.
+  </Accordion>
+</AccordionGroup>
+
+### Example: suppress frequent synthetic timeouts, escalate real factory errors
+
+Say you have a soft timeout set to `10 ms` — it will fire often by design. You want to see real factory errors, but not the synthetic timeout noise.
+
+```csharp
+services.AddLogging(b => b
+    // GLOBAL MIN LEVEL: Warning
+    .SetMinimumLevel(LogLevel.Warning)
+);
+
+services.AddFusionCache()
+    .WithOptions(options =>
+    {
+        // FACTORY SYNTHETIC TIMEOUTS: Debug (SO THEY WILL BE IGNORED)
+        options.FactorySyntheticTimeoutsLogLevel = LogLevel.Debug;
+        // ANY OTHER FACTORY ERRORS: Error (SO THEY WILL -NOT- BE IGNORED)
+        options.FactoryErrorsLogLevel = LogLevel.Error;
+    })
+;
+```
+
+With a global minimum of `Warning`, `Debug`-level events are silently dropped, while `Error`-level events pass through.
+
+## Combining events and logging
+
+You can use FusionCache [events](/events) together with log level overrides to achieve very fine-grained control. For example, to log fail-safe activations only when the cache key contains `"foo"`:
+
+```csharp
+// DECLARE A METHOD/LOCAL FUNCTION TO HANDLE THE EVENTS
+void OnFailSafeActivate(object? sender, FusionCacheEntryEventArgs e)
+{
+    // CHECK FOR THE CACHE KEY
+    if(e.Key.Contains("foo")) {
+        // LOG SOMETHING WITH WARNING LEVEL
+        logger.LogWarning("Fail-safe activation for {Key}", e.Key);
+    }
+}
+
+// CREATE A LOGGER (AS SEEN ABOVE)
+var logger = [...] ;
+
+// SETUP THE OPTIONS
+var options = new FusionCacheOptions() {
+    // SET THE FAIL-SAFE ACTIVATION LOG LEVEL TO SOMETHING VERY LOW
+    FailSafeActivationLogLevel = LogLevel.Trace
+};
+
+// CREATE THE CACHE WITH THE SPECIFIED OPTIONS
+var cache = new FusionCache(options);
+
+// LISTEN FOR FAIL-SAFE ACTIVATION EVENTS
+cache.Events.FailSafeActivate += OnFailSafeActivate;
+
+// DO YOUR THINGS...
+
+// FINALLY, REMEMBER TO UNSUBSCRIBE FROM THE EVENTS TO AVOID MEMORY LEAKS!
+cache.Events.FailSafeActivate -= OnFailSafeActivate;
+```
+
+By setting `FailSafeActivationLogLevel` to `Trace`, FusionCache's built-in log entries for these events are suppressed. Your custom handler takes over and logs only the entries you care about.
+
+## What verbose logging looks like
+
+At `Trace`/`Debug` level, FusionCache logs every internal decision:
+
+```
+[12:13:45 DBG] FUSION (O=1e5b5fbb84fa4df89c1f18e6869e1899 K=foo): calling GetOrDefaultAsync<T> null
+[12:13:45 VRB] FUSION (O=1e5b5fbb84fa4df89c1f18e6869e1899 K=foo): trying to get from memory
+[12:13:45 DBG] FUSION (O=1e5b5fbb84fa4df89c1f18e6869e1899 K=foo): memory entry not found
+[12:13:45 DBG] FUSION (O=1e5b5fbb84fa4df89c1f18e6869e1899 K=foo): return DEFAULT VALUE
+[12:13:47 VRB] FUSION (O=0cbf0731e56143b2b4151fe13b7faaf4 K=foo): waiting to acquire the LOCK
+[12:13:47 VRB] FUSION (O=0cbf0731e56143b2b4151fe13b7faaf4 K=foo): LOCK acquired
+[12:13:47 DBG] FUSION (O=0cbf0731e56143b2b4151fe13b7faaf4 K=foo): calling the factory (timeout=1s)
+[12:13:48 WRN] FUSION (O=0cbf0731e56143b2b4151fe13b7faaf4 K=foo): a synthetic timeout occurred while calling the factory
+[12:13:48 WRN] FUSION (O=0cbf0731e56143b2b4151fe13b7faaf4 K=foo): FAIL-SAFE activated (from memory)
+```
+
+The same operations at `Warning` level produce only the lines that matter:
+
+```
+[12:15:41 WRN] FUSION (O=33859d31231f48a197950c3edd0cccbd K=foo): a synthetic timeout occurred while calling the factory
+[12:15:41 WRN] FUSION (O=33859d31231f48a197950c3edd0cccbd K=foo): FAIL-SAFE activated (from memory)
+```
+
+## Recommended levels by environment
+
+| Environment | Recommended minimum level | Notes |
+|---|---|---|
+| Development | `Debug` | Full visibility into internal decisions |
+| Production (normal) | `Warning` | Errors and potential problems only |
+| Production (debugging) | `Information` or `Debug` | Temporarily lower while investigating; raise back to `Warning` when done |
+
+<Warning>
+  Avoid `Trace` level in production. It logs every internal state transition and will consume significant storage and bandwidth.
+</Warning>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="OpenTelemetry" icon="chart-line" href="/opentelemetry">
+    Full traces and metrics support via the OpenTelemetry standard.
+  </Card>
+  <Card title="Events" icon="bell" href="/events">
+    Subscribe to cache events for custom reactions and conditional logging.
+  </Card>
+</CardGroup>

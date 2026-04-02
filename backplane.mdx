@@ -1,0 +1,141 @@
+---
+title: "Backplane"
+description: "Keep all nodes in sync in real time by broadcasting cache change notifications across your distributed cluster."
+---
+
+In a multi-node deployment, each node has its own in-memory cache (L1). Even when all nodes share a distributed cache (L2), updating a cache entry on one node does not automatically refresh the stale L1 copies sitting on every other node — those remain out of date until their own `Duration` elapses.
+
+This is the **cache coherence problem**, and the backplane solves it.
+
+## How the backplane works
+
+A backplane is a lightweight message bus. Every time FusionCache changes a cache entry — whether through `Set`, `Remove`, `Expire`, or a `GetOrSet` factory call — it publishes a notification to the backplane. Every other connected node receives that notification and reacts accordingly.
+
+<Note>
+Notifications do **not** carry the cached value itself. They contain only the minimum metadata needed to keep nodes in sync: a timestamp, the cache key, and the type of action (set, remove, or expire). This keeps backplane traffic small regardless of payload size.
+</Note>
+
+When a node receives a notification it uses an adaptive strategy:
+
+- If the cache key is **already present** in that node's L1, the node immediately fetches the new value from L2 and updates L1.
+- If the cache key is **not present** in L1, the node simply discards the notification — no unnecessary L2 reads.
+
+FusionCache also distinguishes between notification types:
+
+- **Set** — other nodes update their L1 from L2.
+- **Remove** — other nodes evict the key from L1 entirely, so stale data is never served.
+- **Expire** — other nodes mark their L1 copy as expired (enabling fail-safe fallback) rather than deleting it outright.
+
+## Available packages
+
+Two official backplane implementations are available:
+
+<CardGroup cols={2}>
+  <Card title="StackExchange.Redis" icon="database" href="https://www.nuget.org/packages/ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis/">
+    Production-ready Redis backplane. Use the same Redis instance as your L2 distributed cache or point to a separate one.
+  </Card>
+  <Card title="In-Memory" icon="flask" href="https://www.nuget.org/packages/ZiggyCreatures.FusionCache.Backplane.Memory/">
+    Simple in-process backplane for unit and integration tests. Not suitable for multi-node production use.
+  </Card>
+</CardGroup>
+
+## Setup
+
+The most common configuration uses Redis as both the distributed cache (L2) and the backplane.
+
+<Steps>
+  <Step title="Install the NuGet packages">
+    ```bash
+    dotnet add package ZiggyCreatures.FusionCache
+    dotnet add package ZiggyCreatures.FusionCache.Serialization.NewtonsoftJson
+    dotnet add package Microsoft.Extensions.Caching.StackExchangeRedis
+    dotnet add package ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis
+    ```
+  </Step>
+  <Step title="Register with dependency injection">
+    ```csharp
+    services.AddFusionCache()
+        .WithSerializer(
+            new FusionCacheNewtonsoftJsonSerializer()
+        )
+        .WithDistributedCache(
+            new RedisCache(new RedisCacheOptions { Configuration = "CONNECTION STRING" })
+        )
+        .WithBackplane(
+            new RedisBackplane(new RedisBackplaneOptions { Configuration = "CONNECTION STRING" })
+        );
+    ```
+  </Step>
+</Steps>
+
+### Manual setup (without DI)
+
+If you are not using dependency injection, you can wire everything up directly:
+
+```csharp
+var cache = new FusionCache(new FusionCacheOptions());
+
+var redis = new RedisCache(new RedisCacheOptions()
+{
+    Configuration = "CONNECTION STRING"
+});
+
+var serializer = new FusionCacheNewtonsoftJsonSerializer();
+
+cache.SetupDistributedCache(redis, serializer);
+
+var backplane = new RedisBackplane(new RedisBackplaneOptions()
+{
+    Configuration = "CONNECTION STRING"
+});
+
+cache.SetupBackplane(backplane);
+```
+
+## Configuration options
+
+### BackplaneChannelPrefix
+
+The backplane uses a channel name derived from the cache name and an internal wire-format version suffix. If you share a single Redis instance across multiple independent FusionCache instances, make sure each has a distinct cache name so their backplane channels do not overlap.
+
+### SkipBackplaneNotifications
+
+By default, every write operation publishes a notification. Setting `SkipBackplaneNotifications = true` suppresses notifications for a specific operation (or for all operations via `DefaultEntryOptions`).
+
+This is primarily useful when you use a backplane **without** a distributed cache and want to control exactly when notifications are sent:
+
+```csharp
+// Suppress automatic notifications globally
+cache.DefaultEntryOptions.SkipBackplaneNotifications = true;
+
+// Re-enable for a specific write where the data actually changed
+cache.Set(
+    $"product:{product.Id}",
+    product,
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(5))
+        .SetSkipBackplaneNotifications(false)
+);
+```
+
+### AllowBackgroundBackplaneOperations
+
+When `true`, backplane publish operations run in the background so the calling code does not wait for them. The default is `true`. See [Background Distributed Operations](/background-distributed-operations) for the full picture.
+
+## Auto-recovery
+
+Transient backplane failures — dropped connections, brief Redis restarts — are automatically handled by FusionCache's [Auto-Recovery](/auto-recovery) feature. Failed notifications are queued and retried without any manual intervention.
+
+## Using the backplane without a distributed cache
+
+It is possible to run a backplane without L2, but there are significant trade-offs. Without a shared distributed cache, every eviction triggered by a notification forces the receiving node to go back to the source of truth (database, API) the next time that key is requested. In a busy cluster this can create a thundering-herd effect with each node cycling through evict → refetch → notify → evict on every write.
+
+<Warning>
+If you choose to use the backplane without a distributed cache, set `SkipBackplaneNotifications = true` in `DefaultEntryOptions` and send notifications manually only when you know data has actually changed. Without this discipline the cache becomes effectively useless under write load.
+</Warning>
+
+The recommended and most common configuration is **memory cache (L1) + distributed cache (L2) + backplane**, which gives you full coherence automatically without any extra code.
+
+## Wire format versioning
+
+When FusionCache evolves its internal notification format, it changes the channel name suffix automatically. This means two versions of FusionCache can coexist on the same Redis instance during a rolling deploy without sending malformed messages to each other. Nodes running the old version continue using the old channel; nodes running the new version use the new channel. No coordinated downtime is required.

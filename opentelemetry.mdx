@@ -1,0 +1,159 @@
+---
+title: "OpenTelemetry"
+description: "Full traces and metrics observability for FusionCache using native .NET primitives — no hard dependency on the OpenTelemetry SDK."
+---
+
+Observability lets you see what your system is doing at any given moment. Without it, debugging a cache miss, a timeout, or a fail-safe activation in production is guesswork.
+
+Observability is built from three signals:
+
+- **Logs** — discrete events with context, captured as structured log messages
+- **Traces** — end-to-end request flows that show how operations move through your system
+- **Metrics** — numeric measurements over time, like hit rates and factory call durations
+
+FusionCache covers all three. Logs are handled via the standard `ILogger<T>` interface (see [Logging](/logging)). For traces and metrics, FusionCache uses OpenTelemetry.
+
+## How FusionCache integrates with OpenTelemetry
+
+In .NET, the `Activity`, `ActivitySource`, and `Meter` classes are built into the BCL (Base Class Library). The OpenTelemetry team chose to build on top of these existing primitives rather than introduce separate abstractions. This means library authors — including FusionCache — can emit traces and metrics **without taking a hard dependency on the OpenTelemetry SDK**.
+
+FusionCache uses these native primitives directly. You opt in to consuming those signals by wiring up the OpenTelemetry SDK on your side. The library stays lightweight; the observability pipeline is your concern.
+
+FusionCache is part of the official [OpenTelemetry Registry](https://opentelemetry.io/ecosystem/registry/?s=fusioncache).
+
+## The instrumentation package
+
+The `ZiggyCreatures.FusionCache.OpenTelemetry` NuGet package provides first-class integration with the OpenTelemetry SDK. It adds the `AddFusionCacheInstrumentation()` extension method for both `TracerProviderBuilder` and `MeterProviderBuilder`, along with FusionCache-specific options.
+
+<Steps>
+  <Step title="Install the package">
+    <CodeGroup>
+      ```bash dotnet CLI
+      dotnet add package ZiggyCreatures.FusionCache.OpenTelemetry
+      ```
+      ```bash Package Manager
+      Install-Package ZiggyCreatures.FusionCache.OpenTelemetry
+      ```
+    </CodeGroup>
+  </Step>
+  <Step title="Enable instrumentation">
+    Call `AddFusionCacheInstrumentation()` inside your OpenTelemetry setup.
+
+    **Without dependency injection:**
+
+    ```csharp
+    // SETUP TRACES
+    using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+      .AddFusionCacheInstrumentation()
+      .AddConsoleExporter()
+      .Build();
+
+    // SETUP METRICS
+    using var meterProvider = Sdk.CreateMeterProviderBuilder()
+      .AddFusionCacheInstrumentation()
+      .AddConsoleExporter()
+      .Build();
+    ```
+
+    **With dependency injection:**
+
+    ```csharp
+    services.AddOpenTelemetry()
+      // SETUP TRACES
+      .WithTracing(tracing => tracing
+        .AddFusionCacheInstrumentation()
+        .AddConsoleExporter()
+      )
+      // SETUP METRICS
+      .WithMetrics(metrics => metrics
+        .AddFusionCacheInstrumentation()
+        .AddConsoleExporter()
+      );
+    ```
+  </Step>
+</Steps>
+
+## High-level vs low-level signals
+
+By default, `AddFusionCacheInstrumentation()` emits **high-level signals** — things like `GetOrSet`, `Set`, `Remove`, cache hits, cache misses, and fail-safe activations. These correspond to the operations your application code triggers.
+
+You can also opt in to **low-level signals** from the internal layers: the memory level, the distributed cache level, and the backplane.
+
+### Traces options
+
+`FusionCacheTracesInstrumentationOptions` controls which activity sources are registered:
+
+| Option | Default | Description |
+|---|---|---|
+| `IncludeMemoryLevel` | `false` | Include traces for memory-level operations |
+| `IncludeDistributedLevel` | `true` | Include traces for distributed cache operations |
+| `IncludeBackplane` | `false` | Include traces for backplane operations |
+
+```csharp
+services.AddOpenTelemetry()
+  .WithTracing(tracing => tracing
+    .AddFusionCacheInstrumentation(options =>
+    {
+      options.IncludeMemoryLevel = false;
+      options.IncludeDistributedLevel = true;
+      options.IncludeBackplane = false;
+    })
+    .AddConsoleExporter()
+  );
+```
+
+### Metrics options
+
+`FusionCacheMetricsInstrumentationOptions` controls which meters are registered:
+
+| Option | Default | Description |
+|---|---|---|
+| `IncludeMemoryLevel` | `false` | Include metrics for memory-level operations |
+| `IncludeDistributedLevel` | `false` | Include metrics for distributed cache operations |
+| `IncludeBackplane` | `false` | Include metrics for backplane operations |
+
+```csharp
+services.AddOpenTelemetry()
+  .WithMetrics(metrics => metrics
+    .AddFusionCacheInstrumentation(options =>
+    {
+      options.IncludeMemoryLevel = false;
+      options.IncludeDistributedLevel = true;
+      options.IncludeBackplane = false;
+    })
+    .AddConsoleExporter()
+  );
+```
+
+<Note>
+  Low-level signals expose FusionCache internals. For example, a single high-level `GetOrSet` may produce multiple memory-level events due to locking and re-reads. Use low-level signals for deep diagnostics, not routine monitoring.
+</Note>
+
+## Exporters
+
+The `AddConsoleExporter()` calls above are for local development. In production, swap them out for any OpenTelemetry-compatible exporter.
+
+<CardGroup cols={3}>
+  <Card title="Jaeger" icon="arrow-up-right-from-square" href="https://www.jaegertracing.io/">
+    Open-source distributed tracing backend. Add `AddJaegerExporter()`.
+  </Card>
+  <Card title="Prometheus" icon="arrow-up-right-from-square" href="https://prometheus.io/">
+    Open-source metrics system. Add `AddPrometheusExporter()`.
+  </Card>
+  <Card title="Honeycomb" icon="arrow-up-right-from-square" href="https://www.honeycomb.io/">
+    Observability SaaS with first-class OpenTelemetry support. Add `AddOtlpExporter()`.
+  </Card>
+</CardGroup>
+
+Each exporter has its own NuGet package and configuration. Refer to the [OpenTelemetry .NET documentation](https://opentelemetry.io/docs/languages/net/) for setup details.
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Logging" icon="scroll" href="/logging">
+    Configure structured logging with granular log levels per concern.
+  </Card>
+  <Card title="Events" icon="bell" href="/events">
+    Subscribe to cache events directly in code for custom reactions.
+  </Card>
+</CardGroup>

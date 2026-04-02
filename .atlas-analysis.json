@@ -1,0 +1,115 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "FusionCache",
+  "projectDescription": "A fast, robust, and easy-to-use hybrid cache for .NET with advanced resiliency features including cache stampede protection, fail-safe, multi-level caching, and OpenTelemetry observability.",
+  "theme": "palm",
+  "primaryColor": "#94cb04",
+  "lightColor": "#545454",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "step-by-step"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "core-methods",
+              "options",
+              "cache-levels",
+              "dependency-injection"
+            ]
+          },
+          {
+            "group": "Resiliency",
+            "pages": [
+              "fail-safe",
+              "cache-stampede",
+              "timeouts",
+              "auto-recovery"
+            ]
+          },
+          {
+            "group": "Performance & Scalability",
+            "pages": [
+              "backplane",
+              "eager-refresh",
+              "background-distributed-operations",
+              "conditional-refresh"
+            ]
+          },
+          {
+            "group": "Flexibility",
+            "pages": [
+              "named-caches",
+              "tagging",
+              "adaptive-caching",
+              "microsoft-hybrid-cache",
+              "disk-cache"
+            ]
+          },
+          {
+            "group": "Observability & Extensibility",
+            "pages": [
+              "opentelemetry",
+              "logging",
+              "events",
+              "plugins"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "packages",
+              "comparison"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Hybrid L1+L2 caching with transparent coordination between memory and distributed cache",
+    "Cache stampede protection for both single-node and multi-node scenarios",
+    "Fail-safe mechanism to reuse expired entries during factory failures",
+    "Soft and hard timeouts to prevent slow factories from blocking the application",
+    "Eager refresh to proactively update cache entries before expiration",
+    "Real-time multi-node sync via a backplane (Redis or in-memory)",
+    "Auto-recovery from transient distributed cache and backplane failures",
+    "Tagging support to expire groups of cache entries at once",
+    "Full OpenTelemetry support for traces and metrics",
+    "Native dependency injection and fluent builder API",
+    "Compatible with Microsoft HybridCache abstraction (.NET 9+)",
+    "Named caches for managing multiple independently configured cache instances"
+  ],
+  "publicApiSurface": [
+    "IFusionCache",
+    "FusionCache",
+    "FusionCacheOptions",
+    "FusionCacheEntryOptions",
+    "IFusionCacheBuilder",
+    "IFusionCacheProvider",
+    "IFusionCachePlugin",
+    "IFusionCacheBackplane",
+    "IFusionCacheSerializer",
+    "MaybeValue<T>",
+    "FusionCacheFactoryExecutionContext<T>",
+    "services.AddFusionCache()",
+    "cache.GetOrSet[Async]<T>()",
+    "cache.GetOrDefault[Async]<T>()",
+    "cache.TryGet[Async]<T>()",
+    "cache.Set[Async]<T>()",
+    "cache.Remove[Async]()",
+    "cache.Expire[Async]()",
+    "cache.RemoveByTag[Async]()",
+    "cache.Clear[Async]()"
+  ]
+}

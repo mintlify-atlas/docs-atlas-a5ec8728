@@ -1,0 +1,93 @@
+---
+title: "Background Distributed Operations"
+description: "Run distributed cache writes and backplane notifications in the background to reduce latency in high-throughput multi-node deployments."
+---
+
+When you scale horizontally across multiple nodes, every cache write involves two network round-trips beyond the factory call itself:
+
+1. Saving the value to the distributed cache (L2).
+2. Notifying other nodes via the backplane.
+
+Both operations are necessary for a coherent, synchronized cache — but waiting for them adds latency to every `GetOrSet`, `Set`, and `Remove` call. In high-throughput services, this overhead accumulates quickly.
+
+## The two options
+
+FusionCache exposes two independent flags to move these operations off the critical path:
+
+| Option | Default | Description |
+|---|---|---|
+| `AllowBackgroundDistributedCacheOperations` | `false` | When `true`, the L2 write happens in the background after the memory cache is updated. |
+| `AllowBackgroundBackplaneOperations` | `true` | When `true`, the backplane notification is sent in the background after the L2 write completes. |
+
+Both are entry options, so you can set them globally in `DefaultEntryOptions` or override them per call.
+
+<Note>
+Backplane notifications are only meaningful **after** the distributed cache has been updated — other nodes read from L2 when they receive a notification. For this reason, setting `AllowBackgroundDistributedCacheOperations = true` while leaving `AllowBackgroundBackplaneOperations = false` does not make sense: you cannot skip waiting for L2 but still wait for the backplane.
+</Note>
+
+## Execution time comparison
+
+Assume a factory takes 100 ms, saving to memory takes 1 ms, saving to L2 takes 20 ms, and publishing a backplane notification takes 20 ms.
+
+<AccordionGroup>
+  <Accordion title="Both options false — 141 ms (default)">
+    FusionCache waits for the factory, the L2 write, and the backplane notification before returning. Total: 100 + 1 + 20 + 20 = **141 ms**.
+
+    This is the safest configuration. By the time the call returns, L2 is updated and all nodes have been notified.
+  </Accordion>
+  <Accordion title="AllowBackgroundBackplaneOperations true — 121 ms">
+    FusionCache waits for the factory and the L2 write, then returns. The backplane notification is sent in the background. Total: 100 + 1 + 20 = **121 ms**.
+
+    This is the default configuration. It is a good balance: L2 is guaranteed to be updated before the call returns, so any subsequent request on a different node will read the new value from L2 even without a backplane notification.
+  </Accordion>
+  <Accordion title="Both options true — 101 ms">
+    FusionCache waits only for the factory and the memory cache write, then returns immediately. Both the L2 write and the backplane notification happen in the background. Total: 100 + 1 = **101 ms**.
+
+    This is the fastest configuration. There is a small window where a request on another node could read the previous L2 value, but this window is typically very short.
+  </Accordion>
+</AccordionGroup>
+
+## Setting the options
+
+```csharp
+services.AddFusionCache()
+    .WithDefaultEntryOptions(options =>
+    {
+        options.AllowBackgroundDistributedCacheOperations = true;
+        options.AllowBackgroundBackplaneOperations = true;
+    });
+```
+
+You can also set them per call:
+
+```csharp
+await cache.SetAsync(
+    $"product:{product.Id}",
+    product,
+    options => options
+        .SetDuration(TimeSpan.FromMinutes(5))
+        .SetAllowBackgroundDistributedCacheOperations(true)
+        .SetAllowBackgroundBackplaneOperations(true)
+);
+```
+
+## Transient failures are handled automatically
+
+Running operations in the background raises an obvious question: what happens if the L2 write or the backplane notification fails while no one is waiting on it?
+
+FusionCache's [Auto-Recovery](/auto-recovery) feature handles this transparently. Failures are detected, queued, and retried automatically — you do not need to add any retry logic around your cache calls.
+
+## Trade-offs and defaults
+
+The defaults (`AllowBackgroundDistributedCacheOperations = false`, `AllowBackgroundBackplaneOperations = true`) reflect a practical balance:
+
+- **Waiting for L2** ensures that even if the next request lands on a different node (which has no local L1 copy), it will read the fresh value from L2 rather than re-invoking the factory. In multi-node setups with session affinity disabled this is common.
+- **Not waiting for the backplane** is safe because backplane notifications are fast and the window during which nodes could be out of sync is tiny.
+
+Setting both to `true` is appropriate when:
+- You need maximum throughput and can tolerate a very short inconsistency window.
+- Your workload is read-heavy and you have fail-safe enabled.
+
+Setting both to `false` is appropriate when:
+- You require the strongest guarantee of global cache consistency on every write.
+- Latency is not a primary concern.
